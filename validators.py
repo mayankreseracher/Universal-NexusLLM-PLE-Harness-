@@ -28,8 +28,33 @@ _PLACEHOLDER_RE = re.compile(r"\b(TODO|FIXME|TBD|PLACEHOLDER|XXX)\b")
 _BAD_FLOAT_RE = re.compile(r"(?<![A-Za-z0-9_])(NaN|nan|Infinity|-Infinity|inf|-inf)(?![A-Za-z0-9_])")
 
 
-def validate_shear_wall_memo(text: str) -> Dict[str, Any]:
-    """Check a seismic shear-wall memo contains required numeric results."""
+_INVERTED_AR_RE = re.compile(
+    r"(?:\bl_?w\s*/\s*h_?w\b|\bwall[_\s-]*length\s*/\s*wall[_\s-]*height\b|\blength\s*/\s*height\b|\bL\s*/\s*H\b)",
+    re.I,
+)
+_NON_SI_UNIT_RE = re.compile(r"\b(ksi|psi|psf|pcf|kip|kips|lbf)\b", re.I)
+_BAD_VU_FORMULA_RE = re.compile(
+    r"V_?u\s*=\s*wall[_\s-]*height\s*[x×*]\s*wall[_\s-]*length\s*[x×*]\s*seismic[_\s-]*coefficient(?!\s*[x×*]\s*(?:wall[_\s-]*thickness|t\b))",
+    re.I,
+)
+
+
+def _memo_has_number(text: str, target: float, rel_tol: float = 0.02, abs_tol: float = 0.02) -> bool:
+    """Return True if any numeric token in `text` matches `target` within tolerance."""
+    for m in re.finditer(r"(?<![A-Za-z0-9_])-?\d{1,3}(?:,\d{3})*(?:\.\d+)?|-?\d+(?:\.\d+)?", text):
+        try:
+            val = float(m.group(0).replace(",", ""))
+        except ValueError:
+            continue
+        if abs(val - target) <= max(abs_tol, abs(target) * rel_tol):
+            return True
+    return False
+
+
+def validate_shear_wall_memo(text: str, specs: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Check a seismic shear-wall memo for ACI 318-19 conventions, formulas, units, and spec match."""
+    errors: List[str] = []
+    warnings: List[str] = []
     checks: Dict[str, bool] = {
         "has_aspect_ratio": bool(re.search(r"aspect[\s_-]*ratio|h_?w\s*/\s*l_?w", text, re.I)),
         "has_shear_demand": bool(re.search(r"shear[\s_-]*demand|\bV_?u\b", text, re.I)),
@@ -37,16 +62,61 @@ def validate_shear_wall_memo(text: str) -> Dict[str, Any]:
         "has_ratio": bool(re.search(r"demand[\s_/-]*capacity[\s_-]*ratio|\bD/C\b|utilization", text, re.I)),
         "has_pass_fail": bool(re.search(r"\b(PASS|FAIL|ADEQUATE|INADEQUATE|OK|NOT OK)\b", text, re.I)),
         "has_code_note": bool(re.search(r"\b(ACI\s*318|ACI|IS\s*456|IS\s*13920|Eurocode|ASCE\s*7|governing code)\b", text, re.I)),
+        "correct_ar_convention": not bool(_INVERTED_AR_RE.search(text)),
+        "valid_vu_formula": not bool(_BAD_VU_FORMULA_RE.search(text)),
+        "si_units_consistent": not bool(_NON_SI_UNIT_RE.search(text)),
     }
 
+    if not checks["correct_ar_convention"]:
+        errors.append("inverted aspect ratio convention: ACI 318-19 defines aspect ratio as h_w/l_w (height/length), not l_w/h_w or L/H")
+    if not checks["valid_vu_formula"]:
+        errors.append("incorrect Vu formula: omits wall thickness and unit weight (W = h_w * l_w * t * gamma)")
+    if not checks["si_units_consistent"]:
+        bad_u = sorted(set(m.group(0) for m in _NON_SI_UNIT_RE.finditer(text)))
+        errors.append(f"non-SI unit(s) detected in SI memo: {bad_u}")
+
+    # Cross-check against specs.json when available
+    if isinstance(specs, dict):
+        h = specs.get("wall_height_m") or specs.get("h")
+        l = specs.get("wall_length_m") or specs.get("l")
+        t = specs.get("wall_thickness_m") or specs.get("t")
+        c = specs.get("seismic_coefficient") or specs.get("c")
+        fc = specs.get("concrete_grade_mpa") or specs.get("fc")
+
+        spec_ok = True
+        for label, val in (("wall_height_m", h), ("wall_length_m", l), ("wall_thickness_m", t), ("seismic_coefficient", c), ("concrete_grade_mpa", fc)):
+            if isinstance(val, (int, float)) and not _memo_has_number(text, float(val), rel_tol=0.01, abs_tol=0.005):
+                errors.append(f"spec mismatch: '{label}'={val} missing from memo")
+                spec_ok = False
+        if isinstance(h, (int, float)) and isinstance(l, (int, float)) and float(l) > 0 and float(h) > 0:
+            expected_ar = float(h) / float(l)
+            inverted_ar = float(l) / float(h)
+            if not _memo_has_number(text, expected_ar, rel_tol=0.02, abs_tol=0.02):
+                errors.append(f"aspect ratio mismatch: expected h_w/l_w = {expected_ar:.3f} (not {inverted_ar:.3f})")
+                spec_ok = False
+            elif abs(expected_ar - inverted_ar) > 0.05 and re.search(rf"aspect[\s_-]*ratio[^\n]{{0,50}}\b{inverted_ar:.2f}\b", text, re.I):
+                errors.append(f"aspect ratio appears inverted ({inverted_ar:.2f} instead of h_w/l_w = {expected_ar:.2f})")
+                spec_ok = False
+        checks["matches_specs"] = spec_ok
+
+        # Check completeness cues (SI labels)
+        for unit_lbl in ("m", "kN", "MPa"):
+            if not re.search(rf"\b{unit_lbl}\b", text):
+                warnings.append(f"missing explicit SI unit label: {unit_lbl}")
+
     failed = [k for k, v in checks.items() if not v]
-    status = "FAIL" if failed else "PASS"
+    for k in failed:
+        if k in ("has_aspect_ratio", "has_shear_demand", "has_shear_capacity", "has_ratio", "has_pass_fail", "has_code_note"):
+            errors.append(f"missing: {k}")
+
+    status = "FAIL" if failed else ("WARN" if warnings else "PASS")
     return {
         "check": "shear_wall_memo",
         "status": status,
         "checks": checks,
         "missing": failed,
-        "errors": [f"missing: {k}" for k in failed],
+        "warnings": warnings,
+        "errors": errors,
     }
 
 
@@ -189,7 +259,7 @@ def validate_generic_engineering_file(filename: str, text: str) -> Optional[Dict
     }
 
 
-def validate_artifact_content(filename: str, text: str) -> Optional[Dict[str, Any]]:
+def validate_artifact_content(filename: str, text: str, specs: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
     """Return applicable validator result for a single artifact, or None if clean/binary."""
     p = Path(filename)
     name = p.name.lower()
@@ -208,7 +278,7 @@ def validate_artifact_content(filename: str, text: str) -> Optional[Dict[str, An
         result = validate_ifc4_model(text)
     elif suffix in (".txt", ".md", ".rst", ".tex"):
         if "shear" in name or "wall" in name:
-            result = validate_shear_wall_memo(text)
+            result = validate_shear_wall_memo(text, specs=specs)
         elif "foot" in name or "settlement" in name:
             result = validate_footing_settlement_memo(text)
         elif "cost" in name or "cooling" in name or "tower" in name:

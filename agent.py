@@ -559,6 +559,7 @@ class PLEAgent:
         files_written: Dict[str, Optional[str]],
         ledger: Optional[EngineeringTwinLedger] = None,
         round_idx: int = 0,
+        specs_cache: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         if tool_name == "exec":
             res = await session.exec(
@@ -576,6 +577,13 @@ class PLEAgent:
                 resolved = res.get("path", path)
                 if resolved not in files_read:
                     files_read.append(resolved)
+                if specs_cache is not None and resolved.lower().endswith(".json") and "spec" in resolved.lower():
+                    try:
+                        parsed_spec = json.loads(str(res.get("content") or ""))
+                        if isinstance(parsed_spec, dict):
+                            specs_cache.update(parsed_spec)
+                    except json.JSONDecodeError:
+                        pass
                 if ledger is not None:
                     ledger.record_read(resolved, content=res.get("content"), size=res.get("size"))
                     ledger.record_checkpoint(round_idx, "read_file", f"read {resolved} ({res.get('size')} B)")
@@ -641,13 +649,14 @@ class PLEAgent:
         self,
         files_written: Dict[str, Optional[str]],
         ledger: Optional[EngineeringTwinLedger] = None,
+        specs: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
-        """Validate written text/IFC/JSON/CSV/URDF/Python deliverables."""
+        """Validate written text/IFC/JSON/CSV/URDF/Python deliverables (including specs cross-check)."""
         failures: List[Dict[str, Any]] = []
         for path, content in files_written.items():
             if not isinstance(content, str):
                 continue
-            res = validate_artifact_content(path, content)
+            res = validate_artifact_content(path, content, specs=specs or None)
             if res is None:
                 if ledger is not None:
                     ledger.record_verification(path, "PASS")
@@ -735,8 +744,12 @@ class PLEAgent:
                     f"TASK INSTRUCTION:\n{instruction}\n\n"
                     f"DELIVERABLE LEDGER:\n{ledger.render_compact_summary()}\n\n"
                     "WRITTEN ARTIFACTS:\n" + "\n\n".join(previews) + "\n\n"
-                    "Check: (1) all requested files present, (2) governing codes/units/assumptions explicit, "
-                    "(3) safety/physical plausibility, (4) no contradictions or missing requirements."
+                    "Check ALL 5 strict criteria: "
+                    "(1) Aspect ratio / notation conventions (ACI 318-19 defines shear wall aspect ratio as h_w/l_w, NOT l_w/h_w or L/H); "
+                    "(2) Formula correctness & governing-code clause citations (e.g., Vu = C * W must include thickness & unit weight if self-weight); "
+                    "(3) Structural completeness (given parameters, formula, substitution, result, PASS/FAIL vs constraint, zero placeholders); "
+                    "(4) Strict SI unit consistency (m, kN, MPa) with no missing unit labels or mixed imperial units; "
+                    "(5) Exact self-consistency against input spec files (e.g., specs.json)."
                 ),
             },
         ]
@@ -891,6 +904,7 @@ class PLEAgent:
 
         files_read: List[str] = []
         files_written: Dict[str, Optional[str]] = {}
+        specs_cache: Dict[str, Any] = {}
         expected_deliverables = extract_expected_deliverables(session.instruction, session.workdir)
         ledger = EngineeringTwinLedger(session.session_id, session.workdir)
         verify_nudges = 0
@@ -964,7 +978,7 @@ class PLEAgent:
                     messages.append({"role": "assistant", "content": assistant_text})
                     if is_unambiguous_done(assistant_text) or no_tool_nudges >= 2:
                         if self.enable_verify_gate and verify_nudges < self.max_verify_nudges:
-                            failures = self._run_artifact_verification(files_written, ledger=ledger)
+                            failures = self._run_artifact_verification(files_written, ledger=ledger, specs=specs_cache)
                             if failures:
                                 verify_nudges += 1
                                 report = json.dumps(failures, indent=2)[:6000]
@@ -1042,6 +1056,7 @@ class PLEAgent:
                         files_written=files_written,
                         ledger=ledger,
                         round_idx=round_idx,
+                        specs_cache=specs_cache,
                     )
                     return call, res
 
@@ -1056,7 +1071,7 @@ class PLEAgent:
                     targs = call.get("args") or {}
                     finish_requested = str(targs.get("final_message") or assistant_text or "Task completed.")
                     if self.enable_verify_gate and verify_nudges < self.max_verify_nudges:
-                        failures = self._run_artifact_verification(files_written, ledger=ledger)
+                        failures = self._run_artifact_verification(files_written, ledger=ledger, specs=specs_cache)
                         if failures:
                             finish_requested = None
                             verify_nudges += 1

@@ -164,6 +164,14 @@ def _load_artifacts_tasks() -> Dict[str, Any]:
 
 def _evaluate_gate(expected: List[str], artifacts: Dict[str, str]) -> List[Dict[str, Any]]:
     rows: List[Dict[str, Any]] = []
+    specs_dict: Optional[Dict[str, Any]] = None
+    if "specs.json" in artifacts:
+        try:
+            parsed_sp = json.loads(artifacts["specs.json"])
+            if isinstance(parsed_sp, dict):
+                specs_dict = parsed_sp
+        except json.JSONDecodeError:
+            specs_dict = None
     seen = set()
     all_paths = list(expected) + [f"/workspace/{k}" if not k.startswith("/") else k for k in artifacts.keys()]
     for p in all_paths:
@@ -185,7 +193,7 @@ def _evaluate_gate(expected: List[str], artifacts: Dict[str, str]) -> List[Dict[
             fmt_status = "FAIL"
             detail = "Empty file"
         else:
-            res = validate_artifact_content(norm, content)
+            res = validate_artifact_content(norm, content, specs=specs_dict)
             if res is not None and res.get("status") == "FAIL":
                 fmt_status = "FAIL"
                 detail = "; ".join(res.get("errors") or ["Validation failed"])

@@ -691,3 +691,47 @@ def test_deliverable_gate_extraction_and_checkpoint():
     assert "Repaired report.json" in fm
     assert any(m.get("type") == "write_file" and m.get("path") == "/tmp/ple_checkpoint.md" for m in sent)
     assert any("deliverable gate flagged" in m.get("text", "").lower() for m in sent if m.get("type") == "log")
+
+
+def test_strict_shear_wall_verifier_catches_inversion_formula_si_and_specs():
+    specs = {
+        "wall_height_m": 3.0,
+        "wall_length_m": 4.0,
+        "wall_thickness_m": 0.2,
+        "seismic_coefficient": 0.25,
+        "concrete_grade_mpa": 25.0,
+    }
+    # Actual V7 memo failure pattern: inverted wall_length/wall_height = 1.33 + bad Vu formula
+    bad_memo = (
+        "GIVEN: Wall height 3.0 m, Wall length 4.0 m, Wall thickness 0.2 m, "
+        "Seismic coefficient 0.25, Concrete grade 25.0 MPa.\n"
+        "Aspect ratio = wall_length / wall_height = 4.0 / 3.0 = 1.33 <= 3.0\n"
+        "Shear demand Vu = wall_height x wall_length x seismic_coefficient = 3.0 kN\n"
+        "Shear capacity phi*Vn = 750 kN. D/C ratio = 0.019. PASS. ACI 318-19 §18.10.4.1."
+    )
+    res_bad = validate_shear_wall_memo(bad_memo, specs=specs)
+    assert res_bad["status"] == "FAIL"
+    assert res_bad["checks"]["correct_ar_convention"] is False
+    assert res_bad["checks"]["valid_vu_formula"] is False
+    assert res_bad["checks"]["matches_specs"] is False
+
+    # Non-SI unit check
+    non_si = (
+        "Aspect ratio h_w / l_w = 0.75. Shear demand Vu = 14.4 kN. "
+        "Shear capacity phi*Vn = 750 kN (50 ksi steel). D/C ratio = 0.019. PASS. ACI 318-19."
+    )
+    res_unit = validate_shear_wall_memo(non_si, specs=None)
+    assert res_unit["status"] == "FAIL"
+    assert res_unit["checks"]["si_units_consistent"] is False
+
+    # Clean ACI 318-19 memo matching specs.json passes
+    good_memo = (
+        "GIVEN: Wall height h_w = 3.0 m, Wall length l_w = 4.0 m, Wall thickness t = 0.2 m, "
+        "Seismic coefficient C = 0.25, Concrete grade f'c = 25.0 MPa.\n"
+        "Aspect ratio h_w / l_w = 3.0 / 4.0 = 0.75 <= 3.0.\n"
+        "Shear demand Vu = C * W = 0.25 * 57.6 = 14.4 kN.\n"
+        "Shear capacity phi*Vn = 0.75 * 1000 = 750 kN. D/C ratio = 0.019 <= 1.0.\n"
+        "PASS. Governing code: ACI 318-19 §18.10.4.1."
+    )
+    res_good = validate_shear_wall_memo(good_memo, specs=specs)
+    assert res_good["status"] == "PASS"
