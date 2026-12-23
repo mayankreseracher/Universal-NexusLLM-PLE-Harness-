@@ -76,6 +76,7 @@ def find_free_port(preferred: int = 8788) -> int:
 _REG = MCPToolRegistry()
 register_engineering_tools(_REG, ".")
 register_scientific_tools(_REG)
+_LIVE_JOBS: Dict[str, Dict[str, Any]] = {}
 
 _BUILTIN_TASKS: List[Dict[str, Any]] = [
     {
@@ -366,6 +367,7 @@ async def _run_live_agent(
     max_rounds: int = 12,
     enable_critic: bool = False,
     enable_survey: bool = False,
+    job_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     t0 = time.perf_counter()
     serve_port = find_free_port(0)
@@ -374,6 +376,22 @@ async def _run_live_agent(
     error = ""
     passed = False
     expected = extract_expected_deliverables(instruction, "/workspace")
+
+    def _sync_job(root_dir: Path, done_flag: bool = False) -> Dict[str, Any]:
+        snap = _summarize_trace(
+            name=f"live:{model_name or 'local'}",
+            passed=passed,
+            frames=list(frames),
+            artifacts=_collect_artifacts(root_dir),
+            expected_deliverables=expected,
+            final_message=final_message,
+            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+            error=error,
+        )
+        snap["running"] = not done_flag
+        if job_id is not None:
+            _LIVE_JOBS[job_id] = snap
+        return snap
 
     with tempfile.TemporaryDirectory(prefix="ple_live_") as tmp:
         root = Path(tmp)
@@ -427,6 +445,7 @@ async def _run_live_agent(
                         error = f"Protocol violation: {exc}"
                         break
                     frames.append(msg)
+                    _sync_job(root, done_flag=False)
                     ftype = msg["type"]
                     if ftype in ("log", "usage"):
                         continue
@@ -474,17 +493,7 @@ async def _run_live_agent(
             except subprocess.TimeoutExpired:
                 proc.kill()
 
-        artifacts = _collect_artifacts(root)
-    return _summarize_trace(
-        name=f"live:{model_name}",
-        passed=passed,
-        frames=frames,
-        artifacts=artifacts,
-        expected_deliverables=expected,
-        final_message=final_message,
-        elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-        error=error,
-    )
+        return _sync_job(root, done_flag=True)
 
 
 def _probe_models(base_url: str, api_key: str) -> Dict[str, Any]:
@@ -708,13 +717,16 @@ HTML_PAGE = """<!doctype html>
       return h + ":" + m + ":" + s;
     }
 
-    function renderRun(d) {
+    function renderRun(d, commitHistory = true) {
       LAST_RUN = d;
-      HISTORY.push(d);
-      const totalTasks = HISTORY.length;
-      const avgScore = (HISTORY.reduce((a, x) => a + (x.score || 0), 0) / totalTasks).toFixed(2);
-      const totalCost = HISTORY.reduce((a, x) => a + (x.cost_usd || 0), 0).toFixed(5);
-      const gatePasses = HISTORY.filter(x => (x.gate || []).every(g => g.status === "PASS")).length;
+      if (commitHistory) {
+        HISTORY.push(d);
+      }
+      const list = commitHistory ? HISTORY : HISTORY.concat([d]);
+      const totalTasks = list.length;
+      const avgScore = (list.reduce((a, x) => a + (x.score || 0), 0) / totalTasks).toFixed(2);
+      const totalCost = list.reduce((a, x) => a + (x.cost_usd || 0), 0).toFixed(5);
+      const gatePasses = list.filter(x => (x.gate || []).every(g => g.status === "PASS")).length;
 
       document.getElementById("kScore").textContent = avgScore;
       document.getElementById("kCost").textContent = "$" + totalCost;
@@ -818,12 +830,20 @@ HTML_PAGE = """<!doctype html>
           model_name: document.getElementById("liveModel").value,
           api_key: "",
           instruction: document.getElementById("livePrompt").value,
-          max_rounds: 12,
-          enable_critic: true,
-          enable_survey: true
+          max_rounds: 8,
+          enable_critic: false,
+          enable_survey: false
         })
       });
-      renderRun(await r.json());
+      const startData = await r.json();
+      if (!startData.job_id) { renderRun(startData); return; }
+      while (true) {
+        await new Promise(res => setTimeout(res, 1500));
+        const pr = await fetch("/api/run_status?id=" + encodeURIComponent(startData.job_id));
+        const snap = await pr.json();
+        renderRun(snap, !snap.running);
+        if (!snap.running) break;
+      }
     }
 
     function loadPreset() { document.getElementById("calcArgs").value = JSON.stringify(PRESETS[document.getElementById("calcTool").value], null, 2); }
@@ -870,6 +890,11 @@ class CockpitHandler(BaseHTTPRequestHandler):
         if self.path == "/api/artifacts":
             self._send(HTTPStatus.OK, "application/json", json.dumps(_load_artifacts_tasks()).encode("utf-8"))
             return
+        if self.path.startswith("/api/run_status"):
+            jid = self.path.split("id=", 1)[1].split("&", 1)[0] if "id=" in self.path else ""
+            snap = _LIVE_JOBS.get(jid) or {"running": False, "passed": False, "error": "unknown job", "frames": [], "gate": [], "artifacts": {}, "tokens": {"input": 0, "output": 0, "cached": 0}}
+            self._send(HTTPStatus.OK, "application/json", json.dumps(snap).encode("utf-8"))
+            return
         self._send(HTTPStatus.NOT_FOUND, "application/json", b'{"error":"not found"}')
 
     def do_POST(self) -> None:
@@ -913,16 +938,22 @@ class CockpitHandler(BaseHTTPRequestHandler):
             self._send(HTTPStatus.OK, "application/json", json.dumps(res).encode("utf-8"))
             return
         if self.path == "/api/run_live":
-            res = asyncio.run(_run_live_agent(
-                base_url=str(body.get("base_url") or ""),
-                model_name=str(body.get("model_name") or ""),
-                api_key=str(body.get("api_key") or ""),
-                instruction=str(body.get("instruction") or ""),
-                max_rounds=int(body.get("max_rounds") or 12),
-                enable_critic=bool(body.get("enable_critic")),
-                enable_survey=bool(body.get("enable_survey")),
-            ))
-            self._send(HTTPStatus.OK, "application/json", json.dumps(res).encode("utf-8"))
+            import threading
+            jid = uuid.uuid4().hex[:10]
+            _LIVE_JOBS[jid] = {"running": True, "scenario": "live", "passed": False, "frames": [], "gate": [], "artifacts": {}, "tokens": {"input": 0, "output": 0, "cached": 0}}
+            def _bg():
+                asyncio.run(_run_live_agent(
+                    base_url=str(body.get("base_url") or ""),
+                    model_name=str(body.get("model_name") or ""),
+                    api_key=str(body.get("api_key") or ""),
+                    instruction=str(body.get("instruction") or ""),
+                    max_rounds=int(body.get("max_rounds") or 8),
+                    enable_critic=bool(body.get("enable_critic")),
+                    enable_survey=bool(body.get("enable_survey")),
+                    job_id=jid,
+                ))
+            threading.Thread(target=_bg, daemon=True).start()
+            self._send(HTTPStatus.OK, "application/json", json.dumps({"ok": True, "job_id": jid}).encode("utf-8"))
             return
         self._send(HTTPStatus.NOT_FOUND, "application/json", b'{"error":"not found"}')
 
