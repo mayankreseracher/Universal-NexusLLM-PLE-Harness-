@@ -378,6 +378,20 @@ async def _run_live_agent(
     with tempfile.TemporaryDirectory(prefix="ple_live_") as tmp:
         root = Path(tmp)
         container_wd = "/workspace"
+        # Seed sample input files for built-in dev tasks if applicable
+        if "specs.json" in instruction and not (root / "specs.json").exists():
+            (root / "specs.json").write_text('{"wall_height_m": 3.0, "wall_length_m": 4.0, "wall_thickness_m": 0.2, "seismic_coefficient": 0.25, "concrete_grade_mpa": 25.0}', encoding="utf-8")
+        if "building.ifc" in instruction and not (root / "building.ifc").exists():
+            (root / "building.ifc").write_text(me.BROKEN_IFC4, encoding="utf-8")
+
+        if not model_name.strip():
+            try:
+                probed = _probe_models(base_url, api_key)
+                if probed.get("models"):
+                    model_name = str(probed["models"][0])
+            except Exception:  # noqa: BLE001
+                pass
+
         env = dict(os.environ)
         env["PORT"] = str(serve_port)
         env["LOG_LEVEL"] = "WARNING"
@@ -566,7 +580,7 @@ HTML_PAGE = """<!doctype html>
           <h2>1. Task Ingestion Panel <button class="btn sec" onclick="loadArtifactsTasks()">Load from artifacts/</button></h2>
           <div class="row" style="margin-bottom:8px;">
             <select id="taskSelect" onchange="selectTask()" style="flex:1;"></select>
-            <button class="btn go" onclick="runSelectedTask()">Run Task</button>
+            <button class="btn go" id="runTaskBtn" onclick="runSelectedTask()">Run Task (Live AI)</button>
           </div>
           <div style="font-size:12px;background:#060b16;border:1px solid var(--border);border-radius:8px;padding:9px;">
             <div><strong>Task ID:</strong> <span id="tId" style="color:#7dd3fc;">—</span></div>
@@ -578,7 +592,7 @@ HTML_PAGE = """<!doctype html>
             <summary style="cursor:pointer;color:var(--muted);">Custom / Live Local LLM Override (Ollama / vLLM / Fine-Tuned)</summary>
             <div class="row" style="margin-top:6px;">
               <input id="liveUrl" value="http://127.0.0.1:11434/v1" style="flex:1.4;" placeholder="Base URL"/>
-              <input id="liveModel" value="qwen2.5-coder:7b" style="flex:1;" placeholder="Model"/>
+              <input id="liveModel" value="" style="flex:1;" placeholder="Auto-detect from /v1/models"/>
               <button class="btn sec" onclick="detectModels()">Detect</button>
               <button class="btn" onclick="runLiveCustom()">Run Live LLM</button>
             </div>
@@ -754,10 +768,16 @@ HTML_PAGE = """<!doctype html>
     }
 
     async function runSelectedTask() {
-      const t = TASKS[Number(document.getElementById("taskSelect").value || 0)];
-      if (!t || !t.scenario) { return runLiveCustom(); }
-      const r = await fetch("/api/run_scenario", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ scenario: t.scenario }) });
-      renderRun(await r.json());
+      const btn = document.getElementById("runTaskBtn");
+      btn.disabled = true;
+      btn.textContent = "Running AI...";
+      document.getElementById("workflowList").innerHTML = '<div class="ev THINKING open"><div class="ev-head"><span>🔄 THINKING</span><span>Calling live model...</span></div><div class="ev-body">Executing serve.py against ' + esc(document.getElementById("liveUrl").value) + '</div></div>';
+      try {
+        await runLiveCustom();
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Run Task (Live AI)";
+      }
     }
 
     async function triggerRepair() {
