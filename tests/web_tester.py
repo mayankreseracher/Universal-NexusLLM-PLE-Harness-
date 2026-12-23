@@ -727,6 +727,8 @@ HTML_PAGE = """<!doctype html>
     let HISTORY = [];
     let REPAIR_ROUND = 1;
     let LAST_RUN = null;
+    const OPEN_ARTIFACTS = new Set();
+    const OPEN_FRAMES = new Set();
 
     const PRESETS = {
       sci_eval_expression: { expression: "sin(x)", mode: "integral", var_name: "x", a: 0, b: 3.141592653589793 },
@@ -790,11 +792,12 @@ HTML_PAGE = """<!doctype html>
         const msg = d.error ? ("Error: " + d.error) : (d.running ? "Waiting for first Protocol v1 frame from serve.py..." : "No Protocol v1 frames received for this run.");
         wf.innerHTML = '<div class="ev ' + (d.error ? "FAILED" : "THINKING") + ' open"><div class="ev-head"><span>' + (d.error ? "🔴 FAILED" : "🔄 THINKING") + '</span><span>' + esc(d.scenario || "") + '</span></div><div class="ev-body">' + esc(msg) + '</div></div>';
       } else {
-        wf.innerHTML = frameList.map(f => {
+        wf.innerHTML = frameList.map((f, idx) => {
           const lv = f.level || "THINKING";
           const icon = lv === "DONE" ? "🟢" : (lv === "FAILED" ? "🔴" : (lv === "WARNING" ? "⚠️" : "🔄"));
           const summary = f.path || f.command || f.text || f.final_message || f.message || ("in=" + (f.input_tokens || 0) + " out=" + (f.output_tokens || 0));
-          return '<div class="ev ' + esc(lv) + '" onclick="this.classList.toggle(\\'open\\')">' +
+          const isOpen = OPEN_FRAMES.has(idx) ? " open" : "";
+          return '<div class="ev ' + esc(lv) + isOpen + '" onclick="toggleFrame(' + idx + ', this)">' +
             '<div class="ev-head"><span>' + icon + ' ' + esc(lv) + ' · ' + esc(f.type) + '</span><span>' + esc(String(summary).slice(0, 48)) + '</span></div>' +
             '<div class="ev-body">' + esc(JSON.stringify(f, null, 2)) + '</div></div>';
         }).join("");
@@ -814,11 +817,13 @@ HTML_PAGE = """<!doctype html>
       const arts = d.artifacts || {};
       const keys = Object.keys(arts);
       document.getElementById("artCount").textContent = keys.length + " file(s)";
-      document.getElementById("artifactsList").innerHTML = keys.map(k =>
-        '<div style="margin-bottom:8px;"><div class="row" style="justify-content:space-between;"><strong style="font-size:12px;color:#7dd3fc;">' + esc(k) + '</strong>' +
-        '<div class="row"><button class="btn sec" onclick="toggleArt(this)">View</button><button class="btn warn" onclick="triggerRepair()">Fix</button></div></div>' +
-        '<pre class="raw hidden">' + esc(arts[k]) + '</pre></div>'
-      ).join("") || '<div style="font-size:12px;color:var(--muted);">No files written.</div>';
+      document.getElementById("artifactsList").innerHTML = keys.map(k => {
+        const hid = OPEN_ARTIFACTS.has(k) ? "" : " hidden";
+        const enc = encodeURIComponent(k);
+        return '<div style="margin-bottom:8px;"><div class="row" style="justify-content:space-between;"><strong style="font-size:12px;color:#7dd3fc;">' + esc(k) + '</strong>' +
+          '<div class="row"><button class="btn sec" onclick="toggleArt(\\'' + enc + '\\')">' + (OPEN_ARTIFACTS.has(k) ? "Hide" : "View") + '</button><button class="btn warn" onclick="triggerRepair()">Fix</button></div></div>' +
+          '<pre class="raw' + hid + '" data-art="' + enc + '">' + esc(arts[k]) + '</pre></div>';
+      }).join("") || '<div style="font-size:12px;color:var(--muted);">No files written.</div>';
 
       // Pareto plot
       const maxCost = Math.max(0.01, ...HISTORY.map(x => x.cost_usd || 0));
@@ -830,8 +835,20 @@ HTML_PAGE = """<!doctype html>
       }).join("");
     }
 
-    function toggleArt(btn) {
-      btn.closest("div").parentElement.nextElementSibling.classList.toggle("hidden");
+    function toggleFrame(idx, el) {
+      if (OPEN_FRAMES.has(idx)) OPEN_FRAMES.delete(idx); else OPEN_FRAMES.add(idx);
+      el.classList.toggle("open");
+    }
+
+    function toggleArt(encKey) {
+      const k = decodeURIComponent(encKey);
+      if (OPEN_ARTIFACTS.has(k)) OPEN_ARTIFACTS.delete(k); else OPEN_ARTIFACTS.add(k);
+      const pre = document.querySelector('pre[data-art="' + encKey + '"]');
+      if (pre) {
+        pre.classList.toggle("hidden", !OPEN_ARTIFACTS.has(k));
+        const btn = pre.previousElementSibling.querySelector("button.sec");
+        if (btn) btn.textContent = OPEN_ARTIFACTS.has(k) ? "Hide" : "View";
+      }
     }
 
     async function runSelectedTask() {
