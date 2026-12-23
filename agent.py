@@ -20,6 +20,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import time
 import uuid
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
@@ -813,7 +814,7 @@ class PLEAgent:
             "        issues.append(f'FORMAT_ERROR({type(exc).__name__}: {exc}): {p}')\n"
             "print(json.dumps(issues))\n"
         )
-        cmd = f"python3 -c {json.dumps(py_check)} {json.dumps(json.dumps(targets))}"
+        cmd = f"python3 -c {shlex.quote(py_check)} {shlex.quote(json.dumps(targets))}"
         res = await session.exec(cmd, timeout_sec=30.0)
         if not res.get("ok"):
             return []

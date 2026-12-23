@@ -78,12 +78,42 @@ register_engineering_tools(_REG, ".")
 register_scientific_tools(_REG)
 _LIVE_JOBS: Dict[str, Dict[str, Any]] = {}
 
+import atexit
+import threading
+
+_ACTIVE_SERVE_LOCK = threading.Lock()
+_ACTIVE_SERVE_PROC: Optional[subprocess.Popen] = None
+
+
+def _kill_active_serve() -> None:
+    global _ACTIVE_SERVE_PROC
+    with _ACTIVE_SERVE_LOCK:
+        if _ACTIVE_SERVE_PROC is not None and _ACTIVE_SERVE_PROC.poll() is None:
+            try:
+                _ACTIVE_SERVE_PROC.terminate()
+                _ACTIVE_SERVE_PROC.wait(timeout=3)
+            except Exception:  # noqa: BLE001
+                try:
+                    _ACTIVE_SERVE_PROC.kill()
+                except Exception:  # noqa: BLE001
+                    pass
+        _ACTIVE_SERVE_PROC = None
+
+
+atexit.register(_kill_active_serve)
+
 _BUILTIN_TASKS: List[Dict[str, Any]] = [
     {
         "task_id": "ple-dev-shear-wall-01",
-        "instruction": "Read specs.json and write shear_wall_memo.txt per ACI 318-19.",
+        "instruction": (
+            "Read /workspace/specs.json, call shear_wall_calc using its exact dimensions and seismic parameters "
+            "(include rho_t >= 0.0025 transverse reinforcement check), and write /workspace/shear_wall_memo.txt "
+            "containing: aspect ratio <= 3.0 check, shear demand Vu, nominal shear capacity Vn (concrete + steel), "
+            "strength reduction factor phi, design capacity phi*Vn, D/C <= 1.0 check, reinforcement design note "
+            "(ACI 318-19 §18.10.2.1), PASS/FAIL verdict, and governing code ACI 318-19 §18.10.4.1. Then call finish."
+        ),
         "expected_deliverables": ["/workspace/shear_wall_memo.txt"],
-        "hard_constraints": ["ACI 318-19 D/C <= 1.0", "Aspect ratio <= 3.0", "SI units (m, kN, MPa)"],
+        "hard_constraints": ["ACI 318-19 D/C <= 1.0", "Aspect ratio <= 3.0", "min rho_t >= 0.0025", "SI units (m, kN, MPa)"],
         "scenario": "shear_wall_verify",
     },
     {
@@ -349,6 +379,8 @@ def _safe_map_path(root: Path, container_wd: str, req_path: str) -> Optional[Pat
         rel = norm[len(container_wd.rstrip("/")) + 1 :]
     elif norm == container_wd.rstrip("/"):
         rel = ""
+    elif norm.startswith("/tmp/"):
+        rel = ".tmp/" + norm[len("/tmp/"):]
     else:
         return None
     target = (root / rel).resolve()
@@ -417,13 +449,18 @@ async def _run_live_agent(
         env["MODEL_NAME"] = model_name.strip()
         env["MODEL_API_KEY"] = api_key.strip() or "local-key"
         env["PLE_MAX_ROUNDS"] = str(max(1, min(int(max_rounds), 60)))
-        env["PLE_ENABLE_DOMAIN_STUBS"] = "0"
+        env["PLE_MAX_TOKENS"] = "4096"
+        env["PLE_ENABLE_DOMAIN_STUBS"] = "1"
         env["PLE_ENABLE_CRITIC"] = "1" if enable_critic else "0"
         env["PLE_WORKSPACE_SURVEY"] = "1" if enable_survey else "0"
         env.pop("MODEL_ENDPOINT", None)
         env.pop("ANTHROPIC_BASE_URL", None)
 
+        _kill_active_serve()
+        global _ACTIVE_SERVE_PROC
         proc = subprocess.Popen([sys.executable, str(_SERVE)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        with _ACTIVE_SERVE_LOCK:
+            _ACTIVE_SERVE_PROC = proc
         try:
             await me._wait_for_ws(serve_port, timeout=15.0)
             async with websockets.connect(f"ws://127.0.0.1:{serve_port}", max_size=MAX_FRAME_BYTES) as ws:
@@ -433,11 +470,11 @@ async def _run_live_agent(
                     "session": f"live-{uuid.uuid4().hex[:8]}",
                     "instruction": instruction,
                     "workdir": container_wd,
-                    "limits": {"agent_timeout_sec": 300, "exec_timeout_sec": 30},
+                    "limits": {"agent_timeout_sec": 900, "exec_timeout_sec": 30},
                     "mcp_servers": [],
                 }))
                 while True:
-                    raw = await asyncio.wait_for(ws.recv(), timeout=180)
+                    raw = await asyncio.wait_for(ws.recv(), timeout=300)
                     msg = json.loads(raw)
                     try:
                         validate_outgoing_frame(msg)
@@ -476,8 +513,24 @@ async def _run_live_agent(
                                     fh.write(data)
                                 await ws.send(json.dumps({"type": "result", "id": rid, "ok": True, "result": {"size": fp.stat().st_size}}))
                         elif ftype == "exec":
+                            import shlex as _shlex
+                            cmd_str = str(msg["command"])
+                            use_shell = True
+                            run_cmd: Any = cmd_str
+                            # On Windows local testing, execute `python3 -c ...` via active interpreter without cmd.exe single-quote issues
+                            if os.name == "nt":
+                                root_posix = str(root.resolve()).replace("\\", "/")
+                                cmd_str = cmd_str.replace("/workspace/", root_posix + "/").replace("/tmp/", root_posix + "/.tmp/")
+                                if cmd_str.lstrip().startswith("python3 "):
+                                    try:
+                                        argv = _shlex.split(cmd_str, posix=True)
+                                        argv[0] = sys.executable
+                                        run_cmd = argv
+                                        use_shell = False
+                                    except ValueError:
+                                        run_cmd = f'"{sys.executable}" ' + cmd_str.lstrip()[8:]
                             try:
-                                r = subprocess.run(msg["command"], cwd=str(root), shell=True, capture_output=True, text=True, timeout=20.0)
+                                r = subprocess.run(run_cmd, cwd=str(root), shell=use_shell, capture_output=True, text=True, timeout=20.0)
                                 combined = (r.stdout or "") + (r.stderr or "")
                                 await ws.send(json.dumps({"type": "result", "id": rid, "ok": True, "result": {"exit_code": r.returncode, "output": combined[:20000], "truncated": len(combined) > 20000, "timed_out": False}}))
                             except subprocess.TimeoutExpired:
@@ -487,11 +540,7 @@ async def _run_live_agent(
         except Exception as exc:  # noqa: BLE001
             error = f"{type(exc).__name__}: {exc}"
         finally:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+            _kill_active_serve()
 
         return _sync_job(root, done_flag=True)
 
@@ -734,16 +783,22 @@ HTML_PAGE = """<!doctype html>
       document.getElementById("kDone").textContent = totalTasks;
       document.getElementById("kGate").textContent = Math.round((gatePasses / totalTasks) * 100) + "%";
 
-      // Workflow trace
+    // Workflow trace
       const wf = document.getElementById("workflowList");
-      wf.innerHTML = (d.frames || []).map(f => {
-        const lv = f.level || "THINKING";
-        const icon = lv === "DONE" ? "🟢" : (lv === "FAILED" ? "🔴" : (lv === "WARNING" ? "⚠️" : "🔄"));
-        const summary = f.path || f.command || f.text || f.final_message || f.message || ("in=" + (f.input_tokens || 0) + " out=" + (f.output_tokens || 0));
-        return '<div class="ev ' + esc(lv) + '" onclick="this.classList.toggle(\\'open\\')">' +
-          '<div class="ev-head"><span>' + icon + ' ' + esc(lv) + ' · ' + esc(f.type) + '</span><span>' + esc(String(summary).slice(0, 48)) + '</span></div>' +
-          '<div class="ev-body">' + esc(JSON.stringify(f, null, 2)) + '</div></div>';
-      }).join("");
+      const frameList = d.frames || [];
+      if (frameList.length === 0) {
+        const msg = d.error ? ("Error: " + d.error) : (d.running ? "Waiting for first Protocol v1 frame from serve.py..." : "No Protocol v1 frames received for this run.");
+        wf.innerHTML = '<div class="ev ' + (d.error ? "FAILED" : "THINKING") + ' open"><div class="ev-head"><span>' + (d.error ? "🔴 FAILED" : "🔄 THINKING") + '</span><span>' + esc(d.scenario || "") + '</span></div><div class="ev-body">' + esc(msg) + '</div></div>';
+      } else {
+        wf.innerHTML = frameList.map(f => {
+          const lv = f.level || "THINKING";
+          const icon = lv === "DONE" ? "🟢" : (lv === "FAILED" ? "🔴" : (lv === "WARNING" ? "⚠️" : "🔄"));
+          const summary = f.path || f.command || f.text || f.final_message || f.message || ("in=" + (f.input_tokens || 0) + " out=" + (f.output_tokens || 0));
+          return '<div class="ev ' + esc(lv) + '" onclick="this.classList.toggle(\\'open\\')">' +
+            '<div class="ev-head"><span>' + icon + ' ' + esc(lv) + ' · ' + esc(f.type) + '</span><span>' + esc(String(summary).slice(0, 48)) + '</span></div>' +
+            '<div class="ev-body">' + esc(JSON.stringify(f, null, 2)) + '</div></div>';
+        }).join("");
+      }
 
       // Deliverable Gate
       const gate = d.gate || [];
@@ -792,27 +847,50 @@ HTML_PAGE = """<!doctype html>
       }
     }
 
+    async function _pollJob(jobId) {
+      while (true) {
+        await new Promise(res => setTimeout(res, 1500));
+        const pr = await fetch("/api/run_status?id=" + encodeURIComponent(jobId));
+        const snap = await pr.json();
+        renderRun(snap, !snap.running);
+        if (!snap.running) break;
+      }
+    }
+
     async function triggerRepair() {
       if (!LAST_RUN) return;
+      const rBtn = document.getElementById("repairBtn");
+      const runBtn = document.getElementById("runTaskBtn");
+      rBtn.disabled = true;
+      runBtn.disabled = true;
       const failing = (LAST_RUN.gate || []).filter(g => g.status === "FAIL");
       const issuesText = failing.length
         ? failing.map(g => g.filename + ": " + g.format_check).join("; ")
         : "Re-verify all deliverables";
       document.getElementById("gateNote").textContent = "Running targeted repair round " + REPAIR_ROUND + " (" + issuesText + ")...";
-      const r = await fetch("/api/repair", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          scenario: LAST_RUN.scenario,
-          round: REPAIR_ROUND,
-          issues: failing,
-          base_url: document.getElementById("liveUrl").value,
-          model_name: document.getElementById("liveModel").value,
-        }),
-      });
-      REPAIR_ROUND += 1;
-      renderRun(await r.json());
-      document.getElementById("gateNote").textContent = "Targeted repair round completed — gate re-evaluated.";
+      try {
+        const r = await fetch("/api/repair", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            scenario: LAST_RUN.scenario,
+            round: REPAIR_ROUND,
+            issues: failing,
+            base_url: document.getElementById("liveUrl").value,
+            model_name: document.getElementById("liveModel").value,
+          }),
+        });
+        const data = await r.json();
+        if (data.job_id) {
+          await _pollJob(data.job_id);
+        } else {
+          renderRun(data);
+        }
+        REPAIR_ROUND += 1;
+        document.getElementById("gateNote").textContent = "Targeted repair round completed — gate re-evaluated.";
+      } finally {
+        runBtn.disabled = false;
+      }
     }
 
     async function detectModels() {
@@ -830,20 +908,14 @@ HTML_PAGE = """<!doctype html>
           model_name: document.getElementById("liveModel").value,
           api_key: "",
           instruction: document.getElementById("livePrompt").value,
-          max_rounds: 8,
+          max_rounds: 10,
           enable_critic: false,
           enable_survey: false
         })
       });
       const startData = await r.json();
       if (!startData.job_id) { renderRun(startData); return; }
-      while (true) {
-        await new Promise(res => setTimeout(res, 1500));
-        const pr = await fetch("/api/run_status?id=" + encodeURIComponent(startData.job_id));
-        const snap = await pr.json();
-        renderRun(snap, !snap.running);
-        if (!snap.running) break;
-      }
+      await _pollJob(startData.job_id);
     }
 
     function loadPreset() { document.getElementById("calcArgs").value = JSON.stringify(PRESETS[document.getElementById("calcTool").value], null, 2); }
@@ -911,24 +983,33 @@ class CockpitHandler(BaseHTTPRequestHandler):
             self._send(HTTPStatus.OK, "application/json", json.dumps(res).encode("utf-8"))
             return
         if self.path == "/api/repair":
+            import threading
             scen = str(body.get("scenario") or "")
             issues = body.get("issues") or []
             if scen.startswith("live:"):
                 model_name = scen.split(":", 1)[1]
+                if model_name == "local":
+                    model_name = ""
                 issue_lines = "\n".join(f"- {i.get('filename')}: {i.get('format_check')}" for i in issues) or "- Re-verify all deliverables"
                 repair_prompt = f"REPAIR ROUND {body.get('round', 1)}: Fix these deliverable gate issues and call finish:\n{issue_lines}"
-                res = asyncio.run(_run_live_agent(
-                    base_url=str(body.get("base_url") or ""),
-                    model_name=model_name,
-                    api_key="",
-                    instruction=repair_prompt,
-                    max_rounds=8,
-                    enable_critic=True,
-                    enable_survey=True,
-                ))
+                jid = uuid.uuid4().hex[:10]
+                _LIVE_JOBS[jid] = {"running": True, "scenario": scen, "passed": False, "frames": [], "gate": [], "artifacts": {}, "tokens": {"input": 0, "output": 0, "cached": 0}}
+                def _bg_rep():
+                    asyncio.run(_run_live_agent(
+                        base_url=str(body.get("base_url") or "http://127.0.0.1:11434/v1"),
+                        model_name=model_name,
+                        api_key="",
+                        instruction=repair_prompt,
+                        max_rounds=10,
+                        enable_critic=False,
+                        enable_survey=False,
+                        job_id=jid,
+                    ))
+                threading.Thread(target=_bg_rep, daemon=True).start()
+                self._send(HTTPStatus.OK, "application/json", json.dumps({"ok": True, "job_id": jid}).encode("utf-8"))
             else:
                 res = asyncio.run(_run_mock(scen or "shear_wall_verify"))
-            self._send(HTTPStatus.OK, "application/json", json.dumps(res).encode("utf-8"))
+                self._send(HTTPStatus.OK, "application/json", json.dumps(res).encode("utf-8"))
             return
         if self.path == "/api/probe_models":
             try:
