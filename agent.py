@@ -205,6 +205,23 @@ _DONE_PHRASES = (
 )
 
 
+_DELIVERABLE_PATH_RE = re.compile(
+    r"(?:/workspace/|/app/|/tmp/|(?<![A-Za-z0-9_./-]))([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.(?:pdf|docx|xlsx|zip|json|csv|ifc|ifc4|py|txt|md|urdf|sdf|xml|yaml|yml))\b",
+    re.I,
+)
+
+
+def extract_expected_deliverables(instruction: str, workdir: str = "/workspace") -> List[str]:
+    """Extract likely deliverable file paths named in the task instruction."""
+    seen: List[str] = []
+    for m in _DELIVERABLE_PATH_RE.finditer(instruction or ""):
+        raw = m.group(0)
+        resolved = resolve_task_path(workdir, raw)
+        if resolved not in seen:
+            seen.append(resolved)
+    return seen[:12]
+
+
 def is_unambiguous_done(text: str) -> bool:
     """Return True only when assistant text clearly declares final task completion."""
     if not text or _OPEN_TAG in text:
@@ -749,11 +766,90 @@ class PLEAgent:
             logger.debug("Critic pass skipped due to error: %s", exc)
             return None
 
+    async def _run_deliverable_gate(
+        self,
+        session: TaskSession,
+        expected_paths: List[str],
+        files_written: Dict[str, Optional[str]],
+    ) -> List[str]:
+        """Verify existence, non-empty, and format validity of expected & written deliverables."""
+        targets: List[str] = []
+        for p in list(expected_paths) + list(files_written.keys()):
+            if p not in targets:
+                targets.append(p)
+        if not targets:
+            return []
+
+        py_check = (
+            "import json, os, py_compile, sys, zipfile\n"
+            "issues = []\n"
+            "for p in json.loads(sys.argv[1]):\n"
+            "    if not os.path.isfile(p):\n"
+            "        issues.append(f'MISSING: {p}')\n"
+            "        continue\n"
+            "    sz = os.path.getsize(p)\n"
+            "    if sz == 0:\n"
+            "        issues.append(f'EMPTY: {p}')\n"
+            "        continue\n"
+            "    ext = os.path.splitext(p)[1].lower()\n"
+            "    try:\n"
+            "        if ext in ('.zip', '.docx', '.xlsx'):\n"
+            "            with zipfile.ZipFile(p, 'r') as zf:\n"
+            "                bad = zf.testzip()\n"
+            "                if bad: issues.append(f'CORRUPT_ZIP({bad}): {p}')\n"
+            "        elif ext == '.json':\n"
+            "            with open(p, 'r', encoding='utf-8') as f: json.load(f)\n"
+            "        elif ext == '.py':\n"
+            "            py_compile.compile(p, doraise=True)\n"
+            "        elif ext in ('.ifc', '.ifc4'):\n"
+            "            head = open(p, 'r', encoding='utf-8', errors='replace').read(4096).upper()\n"
+            "            if 'ISO-10303-21' not in head or 'IFC4' not in head:\n"
+            "                issues.append(f'INVALID_IFC4_HEADER: {p}')\n"
+            "        elif ext == '.pdf':\n"
+            "            data = open(p, 'rb').read()\n"
+            "            if not data.startswith(b'%PDF-') or b'%%EOF' not in data[-1024:]:\n"
+            "                issues.append(f'INVALID_PDF: {p}')\n"
+            "    except Exception as exc:\n"
+            "        issues.append(f'FORMAT_ERROR({type(exc).__name__}: {exc}): {p}')\n"
+            "print(json.dumps(issues))\n"
+        )
+        cmd = f"python3 -c {json.dumps(py_check)} {json.dumps(json.dumps(targets))}"
+        res = await session.exec(cmd, timeout_sec=30.0)
+        if not res.get("ok"):
+            return []
+        raw_out = str(res.get("output") or "").strip()
+        try:
+            parsed = json.loads(raw_out.splitlines()[-1]) if raw_out else []
+            return [str(x) for x in parsed] if isinstance(parsed, list) else []
+        except Exception:  # noqa: BLE001
+            return []
+
+    async def _write_checkpoint_file(
+        self,
+        session: TaskSession,
+        expected_paths: List[str],
+        ledger: EngineeringTwinLedger,
+        gate_issues: List[str],
+    ) -> None:
+        """Write /tmp/ple_checkpoint.md inside the task container."""
+        lines = [
+            f"# PLE Checkpoint — {session.session_id}",
+            f"- Workdir: `{session.workdir}`",
+            f"- Expected deliverables: {', '.join(expected_paths) or 'none detected'}",
+            f"- Gate status: {'PASS' if not gate_issues else 'REPAIR_NEEDED'}",
+        ]
+        if gate_issues:
+            lines.append("- Gate issues:")
+            lines.extend(f"  - {iss}" for iss in gate_issues)
+        lines.append("\n## Twin Ledger\n```text\n" + ledger.render_compact_summary() + "\n```")
+        await session.write_file("/tmp/ple_checkpoint.md", "\n".join(lines) + "\n")
+
     async def run_session(self, session: TaskSession) -> str:
         """Execute a complete PLE task over a validated TaskSession."""
         start = time.monotonic()
-        grace_sec = min(120.0, max(15.0, session.agent_timeout_sec * 0.1))
-        deadline = start + max(30.0, session.agent_timeout_sec - grace_sec)
+        # Reserve 2700s (45 min) on 6h runs (or 15% on shorter test limits) for deliverable gate + repair
+        reserve_sec = 2700.0 if session.agent_timeout_sec >= 10800.0 else min(120.0, max(15.0, session.agent_timeout_sec * 0.15))
+        deadline = start + max(30.0, session.agent_timeout_sec - reserve_sec)
 
         await session.send_log(f"Starting session {session.session_id} (workdir={session.workdir}, max_rounds={self.max_rounds})")
 
@@ -794,8 +890,10 @@ class PLEAgent:
 
         files_read: List[str] = []
         files_written: Dict[str, Optional[str]] = {}
+        expected_deliverables = extract_expected_deliverables(session.instruction, session.workdir)
         ledger = EngineeringTwinLedger(session.session_id, session.workdir)
         verify_nudges = 0
+        gate_nudges = 0
         critic_done = False
         no_tool_nudges = 0
         wrapup_sent = False
@@ -970,6 +1068,20 @@ class PLEAgent:
                             await session.send_log(
                                 f"finish blocked by verification ({len(failures)} issue(s), nudge {verify_nudges}/{self.max_verify_nudges})"
                             )
+                            continue
+                    if self.enable_verify_gate and gate_nudges < 2 and finish_requested is not None:
+                        gate_issues = await self._run_deliverable_gate(session, expected_deliverables, files_written)
+                        await self._write_checkpoint_file(session, expected_deliverables, ledger, gate_issues)
+                        if gate_issues:
+                            gate_nudges += 1
+                            finish_requested = None
+                            finish_outcomes.append((call, {
+                                "ok": False,
+                                "deliverable_gate_failed": True,
+                                "issues": gate_issues,
+                                "instruction": "Repair the missing/empty/corrupt deliverables above and call finish again.",
+                            }))
+                            await session.send_log(f"Deliverable gate flagged {len(gate_issues)} issue(s) (round {gate_nudges}/2)")
                             continue
                     if self.enable_critic_pass and not critic_done and finish_requested is not None:
                         critic_done = True

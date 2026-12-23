@@ -25,6 +25,7 @@ try:
         PLEAgent,
         _build_openai_tool_defs,
         compact_messages,
+        extract_expected_deliverables,
         is_unambiguous_done,
         parse_xml_tool_calls,
     )
@@ -56,6 +57,7 @@ except ImportError:
         PLEAgent,
         _build_openai_tool_defs,
         compact_messages,
+        extract_expected_deliverables,
         is_unambiguous_done,
         parse_xml_tool_calls,
     )
@@ -622,5 +624,70 @@ def test_trimmed_schemas_and_critic_pass_and_parallel_exec():
     final_msg, sent = asyncio.run(_run())
     assert "Revised b.txt" in final_msg
     assert any(m.get("type") == "exec" for m in sent)  # workspace survey executed
-    assert sum(1 for m in sent if m.get("type") == "write_file") == 3
+    assert sum(1 for m in sent if m.get("type") == "write_file" and m.get("path") != "/tmp/ple_checkpoint.md") == 3
     assert any("critic flagged" in m.get("text", "").lower() for m in sent if m.get("type") == "log")
+
+
+def test_deliverable_gate_extraction_and_checkpoint():
+    paths = extract_expected_deliverables(
+        "Read input.csv, compute stress, and write /workspace/report.json and model.ifc.",
+        "/workspace",
+    )
+    assert "/workspace/input.csv" in paths
+    assert "/workspace/report.json" in paths
+    assert "/workspace/model.ifc" in paths
+
+    reg = MCPToolRegistry()
+    register_scientific_tools(reg)
+
+    class _GateModel:
+        def __init__(self):
+            self.calls = 0
+
+        async def chat(self, messages, tools=None, temperature=0.2, max_tokens=None):
+            self.calls += 1
+            if self.calls == 1:
+                return {"ok": True, "model": "m", "completion": "", "tool_calls": [{"id": "f1", "tool": "finish", "args": {"final_message": "done"}}], "usage": {"input_tokens": 5, "output_tokens": 5, "cache_read_tokens": 0}}
+            if self.calls == 2:
+                return {"ok": True, "model": "m", "completion": "", "tool_calls": [{"id": "w1", "tool": "write_file", "args": {"path": "report.json", "content": '{"ok": true}'}}], "usage": {"input_tokens": 5, "output_tokens": 5, "cache_read_tokens": 0}}
+            return {"ok": True, "model": "m", "completion": "", "tool_calls": [{"id": "f2", "tool": "finish", "args": {"final_message": "Repaired report.json."}}], "usage": {"input_tokens": 5, "output_tokens": 5, "cache_read_tokens": 0}}
+
+        async def aclose(self):
+            pass
+
+    async def _run():
+        try:
+            from ple_harness.protocol import TaskSession as TS
+        except ImportError:
+            from protocol import TaskSession as TS  # type: ignore[no-redef]
+        sent = []
+        box = {}
+        exec_calls = 0
+
+        async def _send_raw(encoded):
+            nonlocal exec_calls
+            obj = json.loads(encoded)
+            sent.append(obj)
+            if obj.get("type") == "exec":
+                exec_calls += 1
+                out = '["MISSING: /workspace/report.json"]' if exec_calls == 1 else "[]"
+                asyncio.get_running_loop().call_soon(
+                    box["s"].handle_result,
+                    {"type": "result", "id": obj["id"], "ok": True, "result": {"exit_code": 0, "output": out}},
+                )
+            elif obj.get("type") == "write_file":
+                asyncio.get_running_loop().call_soon(
+                    box["s"].handle_result,
+                    {"type": "result", "id": obj["id"], "ok": True, "result": {"size": 12}},
+                )
+
+        ts = TS(_send_raw, "s-gate", "Write /workspace/report.json", "/workspace")
+        box["s"] = ts
+        agent = PLEAgent(tool_registry=reg, model_client=_GateModel(), enable_domain_stubs=False)
+        fm = await agent.run_session(ts)
+        return fm, sent
+
+    fm, sent = asyncio.run(_run())
+    assert "Repaired report.json" in fm
+    assert any(m.get("type") == "write_file" and m.get("path") == "/tmp/ple_checkpoint.md" for m in sent)
+    assert any("deliverable gate flagged" in m.get("text", "").lower() for m in sent if m.get("type") == "log")

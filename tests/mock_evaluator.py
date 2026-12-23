@@ -620,7 +620,7 @@ async def main() -> int:
         return 200, {}, _openai_tool_call("w2", "finish", {"final_message": "Large file chunked write complete."})
 
     def s6_verify(root: Path, frames: List[Dict[str, Any]], fm: str) -> Tuple[bool, str]:
-        writes = [m for m in frames if m["type"] == "write_file"]
+        writes = [m for m in frames if m["type"] == "write_file" and m.get("path") == "/workspace/large.txt"]
         fp = root / "large.txt"
         ok = (
             len(writes) == 2
