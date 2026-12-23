@@ -1,13 +1,13 @@
-"""Interactive Live Agent Cockpit for Universal NexusLLM PLE Harness.
+"""PLE Competition Agent Studio — Interactive Dashboard & Deliverable Gate UI.
 
-Zero external dependencies beyond harness requirements (`websockets`, `httpx`).
 Provides:
-  - Live Local / Custom LLM Runner (Ollama, vLLM, SGLang, llama.cpp, fine-tuned
-    OpenAI-compatible or Anthropic-compatible endpoints) driving real `serve.py`
-  - One-click Model Auto-Detection (`/v1/models`)
-  - Strict Protocol v1 Mock Scenario Runner
-  - Visual Step-by-Step Agent Trace Timeline + Token/Cache KPI Bar + Artifact Inspector
-  - Deterministic Scientific Calculator Workbench (zero-token local MCP tools)
+  1. Task Ingestion Panel (Load from artifacts/ or built-in PLE task presets)
+  2. Agent Workflow Panel (color-coded clickable trace: DONE / THINKING / FAILED / WARNING)
+  3. Deliverable Gate Panel (Filename | Exists | Size | Format Check | Status + Repair Round)
+  4. KPI Dashboard (Score, Cost ($), Time Remaining, Tasks Completed, Gate Pass Rate)
+  5. Score-vs-Cost Pareto Plot (live SVG scatter plot updating per task)
+  6. Artifacts Panel (generated files with View / Fix actions)
+  7. Live Local / Custom LLM Runner & Scientific Calculator Workbench
 
 Run:
     python tests/web_tester.py
@@ -37,6 +37,7 @@ import websockets
 _HERE = Path(__file__).resolve().parent
 _HARNESS_DIR = _HERE.parent
 _SERVE = _HARNESS_DIR / "serve.py"
+_ARTIFACTS_DIR = _HARNESS_DIR / "artifacts"
 
 if _HARNESS_DIR.name == "ple_harness" and str(_HARNESS_DIR.parent) not in sys.path:
     sys.path.insert(0, str(_HARNESS_DIR.parent))
@@ -44,17 +45,21 @@ elif str(_HARNESS_DIR) not in sys.path:
     sys.path.insert(0, str(_HARNESS_DIR))
 
 try:
+    from ple_harness.agent import extract_expected_deliverables
     from ple_harness.mcp_tools import MCPToolRegistry
     from ple_harness.mcp_tools.engineering_tools import register_engineering_tools
     from ple_harness.mcp_tools.scientific_calc import register_scientific_tools
     from ple_harness.protocol import MAX_FRAME_BYTES, REQUEST_TYPES, ProtocolError, validate_outgoing_frame
     from ple_harness.tests import mock_evaluator as me
+    from ple_harness.validators import validate_artifact_content
 except ImportError:
+    from agent import extract_expected_deliverables  # type: ignore[no-redef]
     from mcp_tools import MCPToolRegistry  # type: ignore[no-redef]
     from mcp_tools.engineering_tools import register_engineering_tools  # type: ignore[no-redef]
     from mcp_tools.scientific_calc import register_scientific_tools  # type: ignore[no-redef]
     from protocol import MAX_FRAME_BYTES, REQUEST_TYPES, ProtocolError, validate_outgoing_frame  # type: ignore[no-redef]
     from tests import mock_evaluator as me  # type: ignore[no-redef]
+    from validators import validate_artifact_content  # type: ignore[no-redef]
 
 
 def find_free_port(preferred: int = 8788) -> int:
@@ -72,12 +77,109 @@ _REG = MCPToolRegistry()
 register_engineering_tools(_REG, ".")
 register_scientific_tools(_REG)
 
+_BUILTIN_TASKS: List[Dict[str, Any]] = [
+    {
+        "task_id": "ple-dev-shear-wall-01",
+        "instruction": "Read specs.json and write shear_wall_memo.txt per ACI 318-19.",
+        "expected_deliverables": ["/workspace/shear_wall_memo.txt"],
+        "hard_constraints": ["ACI 318-19 D/C <= 1.0", "Aspect ratio <= 3.0", "SI units (m, kN, MPa)"],
+        "scenario": "shear_wall_verify",
+    },
+    {
+        "task_id": "ple-dev-ifc4-02",
+        "instruction": "Validate building.ifc, fix dangling references, write building_fixed.ifc.",
+        "expected_deliverables": ["/workspace/building_fixed.ifc"],
+        "hard_constraints": ["ISO-10303-21 STEP", "FILE_SCHEMA(('IFC4'))", "0 dangling #refs"],
+        "scenario": "ifc4_dangling_ref",
+    },
+    {
+        "task_id": "ple-dev-projectile-03",
+        "instruction": "Convert 36 km/h to m/s, solve projectile ODE with drag, propagate kinetic energy uncertainty, save projectile_report.json.",
+        "expected_deliverables": ["/workspace/projectile_report.json"],
+        "hard_constraints": ["SI units (m/s, J)", "Valid JSON", "95% CI reported"],
+        "scenario": "scientific_calc_flow",
+    },
+    {
+        "task_id": "ple-dev-cooling-04",
+        "instruction": "Compute a 25-year cooling tower cost study (qty 2, unit $15000) to /workspace/cost_study.txt.",
+        "expected_deliverables": ["/workspace/cost_study.txt"],
+        "hard_constraints": ["25-year horizon", "5% discount rate", "Present worth + LCC"],
+        "scenario": "cost_study_xml",
+    },
+]
+
+
+def _load_artifacts_tasks() -> Dict[str, Any]:
+    tasks: List[Dict[str, Any]] = []
+    if _ARTIFACTS_DIR.exists():
+        for fp in sorted(_ARTIFACTS_DIR.rglob("*.json")):
+            try:
+                data = json.loads(fp.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and ("instruction" in data or "task_id" in data or "id" in data):
+                    instr = str(data.get("instruction") or "")
+                    tid = str(data.get("task_id") or data.get("id") or fp.stem)
+                    deliv = data.get("deliverables") or extract_expected_deliverables(instr)
+                    tasks.append({
+                        "task_id": tid,
+                        "instruction": instr,
+                        "expected_deliverables": deliv,
+                        "hard_constraints": data.get("constraints") or ["Loaded from artifacts/"],
+                        "source": str(fp.relative_to(_HARNESS_DIR)),
+                    })
+            except Exception:  # noqa: BLE001
+                continue
+    return {"from_artifacts": len(tasks) > 0, "tasks": tasks if tasks else _BUILTIN_TASKS}
+
+
+def _evaluate_gate(expected: List[str], artifacts: Dict[str, str]) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    seen = set()
+    all_paths = list(expected) + [f"/workspace/{k}" if not k.startswith("/") else k for k in artifacts.keys()]
+    for p in all_paths:
+        norm = p.lstrip("/")
+        if norm.startswith("workspace/"):
+            norm = norm[len("workspace/"):]
+        if norm in seen:
+            continue
+        seen.add(norm)
+        content = artifacts.get(norm)
+        exists = content is not None
+        size = len(content.encode("utf-8")) if content is not None else 0
+        fmt_status = "PASS"
+        detail = "Valid"
+        if not exists:
+            fmt_status = "FAIL"
+            detail = "Missing file"
+        elif size == 0:
+            fmt_status = "FAIL"
+            detail = "Empty file"
+        else:
+            res = validate_artifact_content(norm, content)
+            if res is not None and res.get("status") == "FAIL":
+                fmt_status = "FAIL"
+                detail = "; ".join(res.get("errors") or ["Validation failed"])
+            elif norm.endswith(".json"):
+                try:
+                    json.loads(content)
+                except json.JSONDecodeError as exc:
+                    fmt_status = "FAIL"
+                    detail = f"Invalid JSON: {exc}"
+        rows.append({
+            "filename": p,
+            "exists": exists,
+            "size": size,
+            "format_check": detail,
+            "status": fmt_status,
+        })
+    return rows
+
 
 def _summarize_trace(
     name: str,
     passed: bool,
     frames: List[Dict[str, Any]],
     artifacts: Dict[str, str],
+    expected_deliverables: List[str],
     final_message: str,
     elapsed_ms: float,
     error: str = "",
@@ -91,7 +193,9 @@ def _summarize_trace(
         ftype = f.get("type", "")
         item: Dict[str, Any] = {"type": ftype}
         if ftype == "log":
-            item["text"] = f.get("text", "")
+            txt = f.get("text", "")
+            item["text"] = txt
+            item["level"] = "WARNING" if ("blocked" in txt.lower() or "flagged" in txt.lower() or "warning" in txt.lower()) else "THINKING"
         elif ftype == "usage":
             usage_count += 1
             it = int(f.get("input_tokens") or 0)
@@ -100,30 +204,39 @@ def _summarize_trace(
             in_tok += it
             out_tok += ot
             cache_tok += ct
-            item.update({"model": f.get("model"), "input_tokens": it, "output_tokens": ot, "cache_read_tokens": ct})
+            item.update({"model": f.get("model"), "input_tokens": it, "output_tokens": ot, "cache_read_tokens": ct, "level": "THINKING"})
         elif ftype == "exec":
-            item.update({"id": f.get("id"), "command": f.get("command")})
+            item.update({"id": f.get("id"), "command": f.get("command"), "level": "THINKING"})
         elif ftype == "read_file":
-            item.update({"id": f.get("id"), "path": f.get("path")})
+            item.update({"id": f.get("id"), "path": f.get("path"), "level": "THINKING"})
         elif ftype == "write_file":
             b = len(base64.b64decode(f["content_b64"])) if f.get("content_b64") else 0
-            item.update({"id": f.get("id"), "path": f.get("path"), "bytes": b, "append": bool(f.get("append"))})
+            item.update({"id": f.get("id"), "path": f.get("path"), "bytes": b, "append": bool(f.get("append")), "level": "DONE"})
         elif ftype == "http":
-            item.update({"id": f.get("id"), "method": f.get("method"), "url": f.get("url")})
+            item.update({"id": f.get("id"), "method": f.get("method"), "url": f.get("url"), "level": "THINKING"})
         elif ftype == "done":
-            item["final_message"] = f.get("final_message", "")
+            item.update({"final_message": f.get("final_message", ""), "level": "DONE"})
         elif ftype == "error":
-            item["message"] = f.get("message", "")
+            item.update({"message": f.get("message", ""), "level": "FAILED"})
         compact_frames.append(item)
+
+    gate_rows = _evaluate_gate(expected_deliverables, artifacts)
+    # Approximate Opus-tier cost ($15/1M in, $75/1M out, $1.5/1M cached)
+    est_cost = (max(0, in_tok - cache_tok) * 15e-6) + (cache_tok * 1.5e-6) + (out_tok * 75e-6)
+    score = 1.0 if (passed and all(r["status"] == "PASS" for r in gate_rows)) else 0.0
+
     return {
         "scenario": name,
         "passed": passed,
+        "score": score,
+        "cost_usd": round(est_cost, 5),
         "error": error,
         "elapsed_ms": round(elapsed_ms, 1),
         "usage_frames": usage_count,
         "tokens": {"input": in_tok, "output": out_tok, "cached": cache_tok},
         "final_message": final_message,
         "artifacts": artifacts,
+        "gate": gate_rows,
         "frames": compact_frames,
     }
 
@@ -138,10 +251,7 @@ def _collect_artifacts(root: Path) -> Dict[str, str]:
         rel = str(fp.relative_to(root)).replace("\\", "/")
         try:
             raw = fp.read_bytes()
-            if len(raw) > 200_000:
-                out[rel] = f"[{len(raw)} bytes — truncated preview]\n" + raw[:2000].decode("utf-8", errors="replace")
-            else:
-                out[rel] = raw.decode("utf-8", errors="replace")
+            out[rel] = raw[:2000].decode("utf-8", errors="replace") if len(raw) > 200_000 else raw.decode("utf-8", errors="replace")
         except Exception as exc:  # noqa: BLE001
             out[rel] = f"[unreadable: {exc}]"
     return out
@@ -157,7 +267,7 @@ def _build_mock_scenario(name: str):
                 c = "Cooling tower 25-year cost study\nInitial cost: $30000.00 | Discount rate: 5%\nPresent worth: $8456.37\nTotal life-cycle cost (LCC): $38456.37\n"
                 return 200, {}, me._openai_text(f'<tool_call>{{"tool": "write_file", "args": {{"path": "/workspace/cost_study.txt", "content": {json.dumps(c)}}}}}</tool_call>')
             return 200, {}, me._openai_text("Task complete. Cost study written and verified ($38,456.37 25-year LCC).")
-        return ("Compute a 25-year cooling tower cost study (qty 2, unit $15000) to /workspace/cost_study.txt.", m, None)
+        return ("Compute a 25-year cooling tower cost study (qty 2, unit $15000) to /workspace/cost_study.txt.", m, None, ["/workspace/cost_study.txt"])
 
     if name == "shear_wall_verify":
         def m(path, payload, hdrs, st):
@@ -173,7 +283,7 @@ def _build_mock_scenario(name: str):
             if st["calls"] == 5:
                 return 200, {}, me._openai_tool_call("c5", "write_file", {"path": "shear_wall_memo.txt", "content": "Aspect ratio 0.75. Shear demand 14.4 kN. Shear capacity 750 kN. D/C ratio 0.019. PASS. Governing code: ACI 318-19 §18.10.4.1."})
             return 200, {}, me._openai_tool_call("c6", "finish", {"final_message": "Shear wall memo verified against ACI 318-19."})
-        return ("Read specs.json and write shear_wall_memo.txt.", m, {"specs.json": '{"h": 3.0, "l": 4.0, "t": 0.2, "c": 0.25}'})
+        return ("Read specs.json and write shear_wall_memo.txt.", m, {"specs.json": '{"h": 3.0, "l": 4.0, "t": 0.2, "c": 0.25}'}, ["/workspace/shear_wall_memo.txt"])
 
     if name == "ifc4_dangling_ref":
         def m(path, payload, hdrs, st):
@@ -185,7 +295,7 @@ def _build_mock_scenario(name: str):
             if st["calls"] == 3:
                 return 200, {}, me._openai_tool_call("c3", "write_file", {"path": "building_fixed.ifc", "content": me.VALID_IFC4})
             return 200, {}, me._openai_tool_call("c4", "finish", {"final_message": "Fixed dangling STEP ref #999 and verified building_fixed.ifc."})
-        return ("Validate building.ifc, fix dangling references, write building_fixed.ifc.", m, {"building.ifc": me.BROKEN_IFC4})
+        return ("Validate building.ifc, fix dangling references, write building_fixed.ifc.", m, {"building.ifc": me.BROKEN_IFC4}, ["/workspace/building_fixed.ifc"])
 
     if name == "scientific_calc_flow":
         def m(path, payload, hdrs, st):
@@ -203,14 +313,14 @@ def _build_mock_scenario(name: str):
                 rep = {"initial_speed_m_s": 10.0, "v_final_m_s": st["v_final"], "kinetic_energy_J": unc_out["nominal"], "uncertainty_J": unc_out["linear_uncertainty"], "ci_95_J": unc_out["ci_95"]}
                 return 200, {}, me._openai_tool_call("sc4", "write_file", {"path": "projectile_report.json", "content": json.dumps(rep, indent=2)})
             return 200, {}, me._openai_tool_call("sc5", "finish", {"final_message": "Projectile ODE + uncertainty verified and saved to projectile_report.json."})
-        return ("Convert 36 km/h to m/s, solve projectile ODE with drag, propagate kinetic energy uncertainty, save projectile_report.json.", m, None)
+        return ("Convert 36 km/h to m/s, solve projectile ODE with drag, propagate kinetic energy uncertainty, save projectile_report.json.", m, None, ["/workspace/projectile_report.json"])
 
     raise ValueError(f"Unknown scenario: {name}")
 
 
 async def _run_mock(name: str) -> Dict[str, Any]:
     t0 = time.perf_counter()
-    instr, model_fn, files = _build_mock_scenario(name)
+    instr, model_fn, files, expected = _build_mock_scenario(name)
     captured_frames: List[Dict[str, Any]] = []
     captured_artifacts: Dict[str, str] = {}
 
@@ -225,6 +335,7 @@ async def _run_mock(name: str) -> Dict[str, Any]:
         passed=res.passed,
         frames=captured_frames,
         artifacts=captured_artifacts,
+        expected_deliverables=expected,
         final_message=res.final_message,
         elapsed_ms=(time.perf_counter() - t0) * 1000.0,
         error="" if res.passed else res.detail,
@@ -262,6 +373,7 @@ async def _run_live_agent(
     final_message = ""
     error = ""
     passed = False
+    expected = extract_expected_deliverables(instruction, "/workspace")
 
     with tempfile.TemporaryDirectory(prefix="ple_live_") as tmp:
         root = Path(tmp)
@@ -331,16 +443,8 @@ async def _run_live_agent(
                                     fh.write(data)
                                 await ws.send(json.dumps({"type": "result", "id": rid, "ok": True, "result": {"size": fp.stat().st_size}}))
                         elif ftype == "exec":
-                            # Execute inside the isolated temp workspace with short timeout
                             try:
-                                r = subprocess.run(
-                                    msg["command"],
-                                    cwd=str(root),
-                                    shell=True,
-                                    capture_output=True,
-                                    text=True,
-                                    timeout=min(float(msg.get("timeout_sec") or 20.0), 25.0),
-                                )
+                                r = subprocess.run(msg["command"], cwd=str(root), shell=True, capture_output=True, text=True, timeout=20.0)
                                 combined = (r.stdout or "") + (r.stderr or "")
                                 await ws.send(json.dumps({"type": "result", "id": rid, "ok": True, "result": {"exit_code": r.returncode, "output": combined[:20000], "truncated": len(combined) > 20000, "timed_out": False}}))
                             except subprocess.TimeoutExpired:
@@ -362,6 +466,7 @@ async def _run_live_agent(
         passed=passed,
         frames=frames,
         artifacts=artifacts,
+        expected_deliverables=expected,
         final_message=final_message,
         elapsed_ms=(time.perf_counter() - t0) * 1000.0,
         error=error,
@@ -387,334 +492,320 @@ HTML_PAGE = """<!doctype html>
 <head>
   <meta charset="utf-8"/>
   <meta name="viewport" content="width=device-width,initial-scale=1"/>
-  <title>Universal NexusLLM — Agent Studio</title>
+  <title>Universal NexusLLM — PLE Competition Agent Studio</title>
   <style>
     :root {
-      --bg:#080d1a; --panel:#0f172a; --card:#131d33; --border:#1e293b;
+      --bg:#070b14; --panel:#0f172a; --card:#131d33; --border:#1e293b;
       --text:#e2e8f0; --muted:#94a3b8; --blue:#3b82f6; --cyan:#06b6d4;
       --green:#10b981; --amber:#f59e0b; --purple:#a855f7; --red:#ef4444;
     }
     * { box-sizing:border-box; }
     body { margin:0; font-family:Inter,system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--text); }
-    header { padding:14px 24px; background:var(--panel); border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; gap:12px; }
-    .brand h1 { margin:0; font-size:17px; font-weight:650; letter-spacing:-0.01em; }
-    .brand p { margin:2px 0 0; font-size:12px; color:var(--muted); }
-    .pill { font-size:12px; padding:5px 11px; border-radius:999px; background:#052e1f; color:#6ee7b7; border:1px solid #047857; white-space:nowrap; }
-    .shell { max-width:1380px; margin:18px auto; padding:0 18px 28px; display:grid; grid-template-columns:1.55fr 1fr; gap:16px; align-items:start; }
-    @media (max-width:1050px) { .shell { grid-template-columns:1fr; } }
-    .card { background:var(--panel); border:1px solid var(--border); border-radius:14px; padding:16px; }
-    .card + .card { margin-top:14px; }
+    header { padding:12px 22px; background:var(--panel); border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; }
+    header h1 { margin:0; font-size:16px; font-weight:700; }
+    header p { margin:2px 0 0; font-size:11px; color:var(--muted); }
+    .pill { font-size:12px; padding:4px 10px; border-radius:999px; background:#052e1f; color:#6ee7b7; border:1px solid #047857; }
+    .wrap { max-width:1440px; margin:14px auto; padding:0 16px 24px; }
+    .kpis { display:grid; grid-template-columns:repeat(5,1fr); gap:10px; margin-bottom:14px; }
+    @media (max-width:850px) { .kpis { grid-template-columns:repeat(2,1fr); } }
+    .kpi { background:var(--panel); border:1px solid var(--border); border-radius:12px; padding:10px 14px; }
+    .kpi .k { font-size:10px; text-transform:uppercase; letter-spacing:0.06em; color:var(--muted); }
+    .kpi .v { font-size:18px; font-weight:700; margin-top:3px; }
+    .main-grid { display:grid; grid-template-columns:1.25fr 1fr; gap:14px; align-items:start; }
+    @media (max-width:1050px) { .main-grid { grid-template-columns:1fr; } }
+    .card { background:var(--panel); border:1px solid var(--border); border-radius:12px; padding:14px; margin-bottom:14px; }
+    .card h2 { margin:0 0 10px; font-size:14px; font-weight:650; display:flex; justify-content:space-between; align-items:center; }
     .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
-    .tabs { display:flex; gap:6px; border-bottom:1px solid var(--border); padding-bottom:10px; margin-bottom:14px; }
-    .tab { background:transparent; color:var(--muted); border:1px solid transparent; border-radius:8px; padding:6px 12px; font-size:13px; cursor:pointer; font-weight:500; }
-    .tab.active { background:var(--card); color:var(--text); border-color:#334155; }
-    button.btn { background:var(--blue); color:#fff; border:none; border-radius:8px; padding:8px 13px; font-size:13px; font-weight:550; cursor:pointer; transition:0.15s; }
+    button.btn { background:var(--blue); color:#fff; border:none; border-radius:7px; padding:7px 12px; font-size:12px; font-weight:600; cursor:pointer; }
     button.btn:hover { background:#2563eb; }
     button.btn.sec { background:var(--card); color:var(--text); border:1px solid #334155; }
-    button.btn.sec:hover { background:#1e293b; }
     button.btn.go { background:#059669; }
-    button.btn.go:hover { background:#047857; }
-    button:disabled { opacity:0.55; cursor:wait; }
-    label { display:block; font-size:11px; text-transform:uppercase; letter-spacing:0.05em; color:var(--muted); margin:10px 0 4px; }
-    input, select, textarea { width:100%; background:#060b16; color:var(--text); border:1px solid #334155; border-radius:8px; padding:8px 10px; font-size:13px; font-family:ui-monospace,Consolas,monospace; }
-    .grid3 { display:grid; grid-template-columns:1.6fr 1fr 0.7fr; gap:8px; }
-    .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
-    .kpis { display:grid; grid-template-columns:repeat(5, 1fr); gap:8px; margin-bottom:14px; }
-    @media (max-width:720px) { .kpis { grid-template-columns:repeat(2,1fr); } }
-    .kpi { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:10px 12px; }
-    .kpi .k { font-size:10px; text-transform:uppercase; letter-spacing:0.06em; color:var(--muted); }
-    .kpi .v { font-size:16px; font-weight:700; margin-top:3px; }
-    .ok { color:#34d399; } .err { color:#f87171; } .warn { color:#fbbf24; }
-    .timeline { display:flex; flex-direction:column; gap:8px; max-height:470px; overflow:auto; padding-right:4px; }
-    .ev { background:var(--card); border:1px solid var(--border); border-left:3px solid #475569; border-radius:9px; padding:9px 12px; font-size:13px; }
-    .ev.log { border-left-color:#64748b; }
-    .ev.usage { border-left-color:var(--purple); }
-    .ev.read_file { border-left-color:var(--cyan); }
-    .ev.write_file { border-left-color:var(--green); }
-    .ev.exec { border-left-color:var(--amber); }
-    .ev.http { border-left-color:#ec4899; }
-    .ev.done { border-left-color:var(--green); background:#07231a; }
-    .ev.error { border-left-color:var(--red); background:#2a0e12; }
-    .ev-head { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:4px; }
-    .tag { font-size:10px; font-weight:700; letter-spacing:0.06em; padding:2px 7px; border-radius:5px; text-transform:uppercase; background:#1e293b; color:#cbd5e1; }
-    .mono { font-family:ui-monospace,Consolas,monospace; font-size:12px; color:#cbd5e1; white-space:pre-wrap; word-break:break-word; }
-    .kv-grid { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-top:10px; }
-    .kv { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:8px 10px; }
-    .kv .k { font-size:10px; color:var(--muted); text-transform:uppercase; }
-    .kv .v { font-size:14px; font-weight:600; font-family:ui-monospace,Consolas,monospace; margin-top:2px; }
-    pre.raw { background:#050914; border:1px solid var(--border); border-radius:9px; padding:12px; font-size:12px; overflow:auto; max-height:440px; margin:0; line-height:1.45; }
+    button.btn.warn { background:#d97706; }
+    input, select, textarea { width:100%; background:#060b16; color:var(--text); border:1px solid #334155; border-radius:7px; padding:7px 9px; font-size:12px; font-family:ui-monospace,Consolas,monospace; }
+    label { display:block; font-size:10px; text-transform:uppercase; color:var(--muted); margin:8px 0 3px; }
+    .ev { background:var(--card); border:1px solid var(--border); border-left:3px solid #475569; border-radius:8px; padding:8px 10px; margin-bottom:7px; cursor:pointer; }
+    .ev.DONE { border-left-color:var(--green); }
+    .ev.THINKING { border-left-color:var(--cyan); }
+    .ev.WARNING { border-left-color:var(--amber); }
+    .ev.FAILED { border-left-color:var(--red); }
+    .ev-head { display:flex; justify-content:space-between; font-size:11px; font-weight:600; }
+    .ev-body { display:none; margin-top:6px; font-family:ui-monospace,Consolas,monospace; font-size:11px; color:#cbd5e1; white-space:pre-wrap; word-break:break-word; }
+    .ev.open .ev-body { display:block; }
+    table { width:100%; border-collapse:collapse; font-size:12px; }
+    th, td { text-align:left; padding:7px 8px; border-bottom:1px solid var(--border); }
+    th { font-size:10px; text-transform:uppercase; color:var(--muted); }
+    .ok { color:#34d399; font-weight:700; } .err { color:#f87171; font-weight:700; } .warn-t { color:#fbbf24; font-weight:700; }
+    pre.raw { background:#050914; border:1px solid var(--border); border-radius:8px; padding:10px; font-size:11px; overflow:auto; max-height:240px; margin:6px 0 0; }
+    .timeline { max-height:320px; overflow:auto; }
     .hidden { display:none !important; }
-    .note { font-size:12px; color:var(--muted); margin-top:8px; }
   </style>
 </head>
 <body>
   <header>
-    <div class="brand">
-      <h1>Universal NexusLLM — Agent Studio</h1>
-      <p>Protocol v1 WebSocket Runtime · Dual API (Anthropic Cache / OpenAI-Compat) · Parallel Tools · TwinLedger</p>
+    <div>
+      <h1>Universal NexusLLM — PLE Competition Agent Studio</h1>
+      <p>google-cloud/claude-opus-5-5 · Protocol v1 · TwinLedger · Deliverable Gate &amp; Repair</p>
     </div>
     <span class="pill" id="healthBadge">Connecting...</span>
   </header>
 
-  <div class="shell">
-    <div>
-      <div class="card">
-        <div class="tabs">
-          <button class="tab active" id="modeMockBtn" onclick="setMode('mock')">Protocol Mock Scenarios</button>
-          <button class="tab" id="modeLiveBtn" onclick="setMode('live')">Live Local / Custom LLM</button>
-        </div>
-
-        <div id="mockPanel">
-          <div class="row">
-            <button class="btn" onclick="runMock('scientific_calc_flow')">Scientific Calc + ODE</button>
-            <button class="btn" onclick="runMock('shear_wall_verify')">Shear Wall + AutoFix</button>
-            <button class="btn" onclick="runMock('ifc4_dangling_ref')">IFC4 Repair</button>
-            <button class="btn sec" onclick="runMock('cost_study_xml')">Cost Study (XML)</button>
-          </div>
-          <p class="note">Verifies real <code>serve.py</code> WebSocket framing, chunking, validators, and <code>sci_*</code> tools with canned model turns ($0 cost).</p>
-        </div>
-
-        <div id="livePanel" class="hidden">
-          <div class="grid3">
-            <div>
-              <label>OpenAI-Compat Base URL (Ollama / vLLM / Fine-Tuned)</label>
-              <input id="liveUrl" value="http://127.0.0.1:11434/v1" placeholder="http://127.0.0.1:11434/v1"/>
-            </div>
-            <div>
-              <label>Model Name</label>
-              <input id="liveModel" value="qwen2.5-coder:7b" placeholder="model id"/>
-            </div>
-            <div>
-              <label>Max Rounds</label>
-              <input id="liveRounds" type="number" value="12" min="1" max="60"/>
-            </div>
-          </div>
-          <div class="grid2">
-            <div>
-              <label>API Key (optional for local)</label>
-              <input id="liveKey" type="password" placeholder="local-key"/>
-            </div>
-            <div style="display:flex;align-items:flex-end;gap:14px;padding-bottom:6px;font-size:12px;color:var(--muted);">
-              <label style="margin:0;display:flex;align-items:center;gap:6px;text-transform:none;"><input id="liveCritic" type="checkbox" style="width:auto;"/> Critic pass</label>
-              <label style="margin:0;display:flex;align-items:center;gap:6px;text-transform:none;"><input id="liveSurvey" type="checkbox" style="width:auto;"/> Workspace survey</label>
-            </div>
-          </div>
-          <label>Task Prompt</label>
-          <textarea id="livePrompt" rows="3">Convert 72 km/h to m/s using sci_dimensional_check, solve dy/dt = -0.5*y from t=0 to 2 with y(0)=10 using sci_solve_ode, write result.json to /workspace/result.json, then call finish.</textarea>
-          <div class="row" style="margin-top:10px;">
-            <button class="btn go" id="liveRunBtn" onclick="runLive()">Run Live Agent</button>
-            <button class="btn sec" onclick="detectModels()">Detect Local Models</button>
-            <span id="probeStatus" class="note" style="margin:0;"></span>
-          </div>
-          <p class="note">Executes in an isolated temporary <code>/workspace</code> with domain stubs hidden so the agent only sees lean protocol + <code>sci_*</code> tools.</p>
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="kpis">
-          <div class="kpi"><div class="k">Status</div><div class="v" id="kStatus">—</div></div>
-          <div class="kpi"><div class="k">Frames</div><div class="v" id="kFrames">0</div></div>
-          <div class="kpi"><div class="k">In / Out Tokens</div><div class="v" id="kTokens">0 / 0</div></div>
-          <div class="kpi"><div class="k">Cached Tokens</div><div class="v" id="kCached">0</div></div>
-          <div class="kpi"><div class="k">Elapsed</div><div class="v" id="kTime">—</div></div>
-        </div>
-
-        <div class="tabs">
-          <button class="tab active" id="vTraceBtn" onclick="setView('trace')">Trace Timeline</button>
-          <button class="tab" id="vArtBtn" onclick="setView('artifacts')">Artifacts (<span id="artCount">0</span>)</button>
-          <button class="tab" id="vRawBtn" onclick="setView('raw')">Raw JSON</button>
-        </div>
-
-        <div id="vTrace" class="timeline">
-          <div class="ev log"><div class="ev-head"><span class="tag">READY</span></div><div class="mono">Run a scenario or connect a local LLM to inspect the live Protocol v1 execution trace.</div></div>
-        </div>
-        <div id="vArt" class="hidden"></div>
-        <pre id="vRaw" class="raw hidden">{ "status": "idle" }</pre>
-      </div>
+  <div class="wrap">
+    <!-- 4. KPI DASHBOARD -->
+    <div class="kpis">
+      <div class="kpi"><div class="k">Score</div><div class="v" id="kScore">—</div></div>
+      <div class="kpi"><div class="k">Est. Cost ($)</div><div class="v" id="kCost">$0.0000</div></div>
+      <div class="kpi"><div class="k">Time Remaining (6h)</div><div class="v" id="kTime">06:00:00</div></div>
+      <div class="kpi"><div class="k">Tasks Completed</div><div class="v" id="kDone">0</div></div>
+      <div class="kpi"><div class="k">Gate Pass Rate</div><div class="v" id="kGate">—</div></div>
     </div>
 
-    <div class="card">
-      <h2 style="margin:0 0 4px;font-size:15px;">Scientific Calculator Workbench</h2>
-      <p class="note" style="margin:0 0 10px;">Zero-token deterministic local MCP tools (pure Python stdlib, safe AST).</p>
-      <label for="calcTool">Tool</label>
-      <select id="calcTool" onchange="loadPreset()">
-        <option value="sci_eval_expression">sci_eval_expression (eval / derivative / integral / root)</option>
-        <option value="sci_dimensional_check">sci_dimensional_check (compound SI/Imperial units)</option>
-        <option value="sci_solve_ode">sci_solve_ode (Dormand-Prince RK45)</option>
-        <option value="sci_solve_linear_system">sci_solve_linear_system (Ax = b, det, cond)</option>
-        <option value="sci_uncertainty_propagate">sci_uncertainty_propagate (linear + Monte Carlo)</option>
-        <option value="sci_constants_lookup">sci_constants_lookup (CODATA + eng constants)</option>
-      </select>
-      <label for="calcArgs">Arguments (JSON)</label>
-      <textarea id="calcArgs" rows="7"></textarea>
-      <div class="row" style="margin-top:10px;">
-        <button class="btn" onclick="runTool()">Execute Tool</button>
-        <button class="btn sec" onclick="toggleCalcRaw()">Toggle Raw JSON</button>
+    <div class="main-grid">
+      <div>
+        <!-- 1. TASK INGESTION PANEL -->
+        <div class="card">
+          <h2>1. Task Ingestion Panel <button class="btn sec" onclick="loadArtifactsTasks()">Load from artifacts/</button></h2>
+          <div class="row" style="margin-bottom:8px;">
+            <select id="taskSelect" onchange="selectTask()" style="flex:1;"></select>
+            <button class="btn go" onclick="runSelectedTask()">Run Task</button>
+          </div>
+          <div style="font-size:12px;background:#060b16;border:1px solid var(--border);border-radius:8px;padding:9px;">
+            <div><strong>Task ID:</strong> <span id="tId" style="color:#7dd3fc;">—</span></div>
+            <div style="margin-top:4px;"><strong>Instruction:</strong> <span id="tInstr">—</span></div>
+            <div style="margin-top:4px;"><strong>Expected Deliverables:</strong> <span id="tDeliv" style="color:#6ee7b7;">—</span></div>
+            <div style="margin-top:4px;"><strong>Hard Constraints:</strong> <span id="tConst" style="color:#fcd34d;">—</span></div>
+          </div>
+          <details style="margin-top:8px;font-size:12px;">
+            <summary style="cursor:pointer;color:var(--muted);">Custom / Live Local LLM Override (Ollama / vLLM / Fine-Tuned)</summary>
+            <div class="row" style="margin-top:6px;">
+              <input id="liveUrl" value="http://127.0.0.1:11434/v1" style="flex:1.4;" placeholder="Base URL"/>
+              <input id="liveModel" value="qwen2.5-coder:7b" style="flex:1;" placeholder="Model"/>
+              <button class="btn sec" onclick="detectModels()">Detect</button>
+              <button class="btn" onclick="runLiveCustom()">Run Live LLM</button>
+            </div>
+            <textarea id="livePrompt" rows="2" style="margin-top:6px;" placeholder="Custom instruction..."></textarea>
+          </details>
+        </div>
+
+        <!-- 2. AGENT WORKFLOW PANEL -->
+        <div class="card">
+          <h2>2. Agent Workflow Panel <span style="font-size:11px;color:var(--muted);font-weight:400;">Click entry to expand</span></h2>
+          <div id="workflowList" class="timeline">
+            <div class="ev THINKING open"><div class="ev-head"><span>🔄 READY</span><span>Protocol v1</span></div><div class="ev-body">Select a task above and click Run Task.</div></div>
+          </div>
+        </div>
+
+        <!-- 6. ARTIFACTS PANEL -->
+        <div class="card">
+          <h2>6. Artifacts Panel <span id="artCount" style="font-size:11px;color:var(--muted);">0 files</span></h2>
+          <div id="artifactsList"><div style="font-size:12px;color:var(--muted);">No artifacts generated yet.</div></div>
+        </div>
       </div>
-      <div id="calcCards" class="kv-grid"></div>
-      <pre id="calcRaw" class="raw hidden" style="margin-top:10px;">{ "ready": true }</pre>
+
+      <div>
+        <!-- 3. DELIVERABLE GATE PANEL -->
+        <div class="card">
+          <h2>
+            3. Deliverable Gate Panel
+            <button class="btn warn" id="repairBtn" onclick="triggerRepair()" disabled>Trigger Repair Round [1]</button>
+          </h2>
+          <table>
+            <thead><tr><th>Filename</th><th>Exists</th><th>Size</th><th>Format Check</th><th>Status</th></tr></thead>
+            <tbody id="gateBody"><tr><td colspan="5" style="color:var(--muted);">Run a task to evaluate deliverables.</td></tr></tbody>
+          </table>
+          <div id="gateNote" style="font-size:11px;color:var(--muted);margin-top:8px;"></div>
+        </div>
+
+        <!-- 5. SCORE-VS-COST PARETO PLOT -->
+        <div class="card">
+          <h2>5. Score-vs-Cost Pareto Plot <span style="font-size:11px;color:var(--muted);font-weight:400;">Live per-task</span></h2>
+          <svg id="paretoSvg" viewBox="0 0 420 210" width="100%" style="background:#060b16;border:1px solid var(--border);border-radius:8px;">
+            <line x1="45" y1="15" x2="45" y2="175" stroke="#334155"/>
+            <line x1="45" y1="175" x2="400" y2="175" stroke="#334155"/>
+            <text x="220" y="198" text-anchor="middle" fill="#94a3b8" font-size="10">Estimated Cost (USD)</text>
+            <text x="14" y="95" text-anchor="middle" fill="#94a3b8" font-size="10" transform="rotate(-90 14 95)">Score (0–1)</text>
+            <text x="38" y="22" text-anchor="end" fill="#64748b" font-size="9">1.0</text>
+            <text x="38" y="175" text-anchor="end" fill="#64748b" font-size="9">0.0</text>
+            <g id="paretoPoints"></g>
+          </svg>
+        </div>
+
+        <!-- Scientific Calculator Quick Check -->
+        <div class="card">
+          <h2>Scientific Calculator Quick Check</h2>
+          <div class="row" style="margin-bottom:6px;">
+            <select id="calcTool" onchange="loadPreset()" style="flex:1;">
+              <option value="sci_eval_expression">sci_eval_expression</option>
+              <option value="sci_dimensional_check">sci_dimensional_check</option>
+              <option value="sci_solve_ode">sci_solve_ode (RK45)</option>
+              <option value="sci_solve_linear_system">sci_solve_linear_system</option>
+              <option value="sci_uncertainty_propagate">sci_uncertainty_propagate</option>
+              <option value="sci_constants_lookup">sci_constants_lookup</option>
+            </select>
+            <button class="btn" onclick="runTool()">Run</button>
+          </div>
+          <textarea id="calcArgs" rows="3"></textarea>
+          <pre id="calcOut" class="raw" style="max-height:110px;">{}</pre>
+        </div>
+      </div>
     </div>
   </div>
 
   <script>
+    let TASKS = [];
+    let HISTORY = [];
+    let REPAIR_ROUND = 1;
+    let LAST_RUN = null;
+
     const PRESETS = {
       sci_eval_expression: { expression: "sin(x)", mode: "integral", var_name: "x", a: 0, b: 3.141592653589793 },
       sci_dimensional_check: { value: 36, from_unit: "km/h", to_unit: "m/s", check_equals_unit: "m/s" },
       sci_solve_ode: { rhs_expressions: ["v", "-g_0 - 0.05*v*abs(v)"], state_names: ["y", "v"], y0: [100, 10], t_start: 0, t_end: 2 },
       sci_solve_linear_system: { matrix_A: [[2,1,0],[1,3,1],[0,1,2]], vector_b: [1,2,3] },
-      sci_uncertainty_propagate: { expression: "m * a", nominal_values: { m: 10, a: 2 }, uncertainties: { m: 0.3, a: 0.08 }, monte_carlo_samples: 2000 },
+      sci_uncertainty_propagate: { expression: "m * a", nominal_values: { m: 10, a: 2 }, uncertainties: { m: 0.3, a: 0.08 } },
       sci_constants_lookup: { names: ["c", "h", "k_B", "sigma_sb", "steel_E"] }
     };
 
-    function esc(s) {
-      return String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+    function esc(s) { return String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
+
+    async function loadArtifactsTasks() {
+      const r = await fetch("/api/artifacts");
+      const d = await r.json();
+      TASKS = d.tasks || [];
+      const sel = document.getElementById("taskSelect");
+      sel.innerHTML = TASKS.map((t, i) => '<option value="' + i + '">' + esc(t.task_id) + (d.from_artifacts ? ' [artifacts/]' : ' [preset]') + '</option>').join("");
+      selectTask();
     }
 
-    function setMode(m) {
-      document.getElementById("modeMockBtn").classList.toggle("active", m === "mock");
-      document.getElementById("modeLiveBtn").classList.toggle("active", m === "live");
-      document.getElementById("mockPanel").classList.toggle("hidden", m !== "mock");
-      document.getElementById("livePanel").classList.toggle("hidden", m !== "live");
+    function selectTask() {
+      const t = TASKS[Number(document.getElementById("taskSelect").value || 0)];
+      if (!t) return;
+      document.getElementById("tId").textContent = t.task_id;
+      document.getElementById("tInstr").textContent = t.instruction;
+      document.getElementById("tDeliv").textContent = (t.expected_deliverables || []).join(", ") || "none";
+      document.getElementById("tConst").textContent = (t.hard_constraints || []).join(" · ");
+      document.getElementById("livePrompt").value = t.instruction;
     }
 
-    function setView(v) {
-      document.getElementById("vTraceBtn").classList.toggle("active", v === "trace");
-      document.getElementById("vArtBtn").classList.toggle("active", v === "artifacts");
-      document.getElementById("vRawBtn").classList.toggle("active", v === "raw");
-      document.getElementById("vTrace").classList.toggle("hidden", v !== "trace");
-      document.getElementById("vArt").classList.toggle("hidden", v !== "artifacts");
-      document.getElementById("vRaw").classList.toggle("hidden", v !== "raw");
+    function fmtTimeLeft(ms) {
+      const rem = Math.max(0, Math.floor((21600000 - ms) / 1000));
+      const h = String(Math.floor(rem / 3600)).padStart(2, "0");
+      const m = String(Math.floor((rem % 3600) / 60)).padStart(2, "0");
+      const s = String(rem % 60).padStart(2, "0");
+      return h + ":" + m + ":" + s;
     }
 
-    function renderResult(d) {
-      const stEl = document.getElementById("kStatus");
-      stEl.textContent = d.passed ? "PASS" : "FAIL";
-      stEl.className = "v " + (d.passed ? "ok" : "err");
-      document.getElementById("kFrames").textContent = (d.frames || []).length;
-      const t = d.tokens || { input: 0, output: 0, cached: 0 };
-      document.getElementById("kTokens").textContent = t.input + " / " + t.output;
-      document.getElementById("kCached").textContent = t.cached;
-      document.getElementById("kTime").textContent = d.elapsed_ms ? d.elapsed_ms + " ms" : "—";
+    function renderRun(d) {
+      LAST_RUN = d;
+      HISTORY.push(d);
+      const totalTasks = HISTORY.length;
+      const avgScore = (HISTORY.reduce((a, x) => a + (x.score || 0), 0) / totalTasks).toFixed(2);
+      const totalCost = HISTORY.reduce((a, x) => a + (x.cost_usd || 0), 0).toFixed(5);
+      const gatePasses = HISTORY.filter(x => (x.gate || []).every(g => g.status === "PASS")).length;
 
-      const traceEl = document.getElementById("vTrace");
-      const cards = [];
-      if (d.error) {
-        cards.push('<div class="ev error"><div class="ev-head"><span class="tag">ERROR</span></div><div class="mono">' + esc(d.error) + '</div></div>');
-      }
-      for (const f of (d.frames || [])) {
-        let body = "";
-        let meta = "";
-        if (f.type === "log") body = f.text;
-        else if (f.type === "usage") { meta = f.model || ""; body = "in=" + f.input_tokens + " · out=" + f.output_tokens + " · cached=" + f.cache_read_tokens; }
-        else if (f.type === "read_file") body = f.path;
-        else if (f.type === "write_file") { meta = f.bytes + " B" + (f.append ? " (append)" : ""); body = f.path; }
-        else if (f.type === "exec") body = f.command;
-        else if (f.type === "http") { meta = f.method; body = f.url; }
-        else if (f.type === "done") body = f.final_message;
-        else if (f.type === "error") body = f.message;
-        cards.push('<div class="ev ' + esc(f.type) + '"><div class="ev-head"><span class="tag">' + esc(f.type) + '</span><span style="font-size:11px;color:#94a3b8;">' + esc(meta) + '</span></div><div class="mono">' + esc(body) + '</div></div>');
-      }
-      traceEl.innerHTML = cards.join("") || '<div class="ev log"><div class="mono">No frames emitted.</div></div>';
+      document.getElementById("kScore").textContent = avgScore;
+      document.getElementById("kCost").textContent = "$" + totalCost;
+      document.getElementById("kTime").textContent = fmtTimeLeft(d.elapsed_ms || 0);
+      document.getElementById("kDone").textContent = totalTasks;
+      document.getElementById("kGate").textContent = Math.round((gatePasses / totalTasks) * 100) + "%";
 
+      // Workflow trace
+      const wf = document.getElementById("workflowList");
+      wf.innerHTML = (d.frames || []).map(f => {
+        const lv = f.level || "THINKING";
+        const icon = lv === "DONE" ? "🟢" : (lv === "FAILED" ? "🔴" : (lv === "WARNING" ? "⚠️" : "🔄"));
+        const summary = f.path || f.command || f.text || f.final_message || f.message || ("in=" + (f.input_tokens || 0) + " out=" + (f.output_tokens || 0));
+        return '<div class="ev ' + esc(lv) + '" onclick="this.classList.toggle(\\'open\\')">' +
+          '<div class="ev-head"><span>' + icon + ' ' + esc(lv) + ' · ' + esc(f.type) + '</span><span>' + esc(String(summary).slice(0, 48)) + '</span></div>' +
+          '<div class="ev-body">' + esc(JSON.stringify(f, null, 2)) + '</div></div>';
+      }).join("");
+
+      // Deliverable Gate
+      const gate = d.gate || [];
+      document.getElementById("gateBody").innerHTML = gate.map(g =>
+        '<tr><td>' + esc(g.filename) + '</td><td>' + (g.exists ? "Yes" : "No") + '</td><td>' + g.size + ' B</td><td>' + esc(g.format_check) + '</td><td class="' + (g.status === "PASS" ? "ok" : "err") + '">' + esc(g.status) + '</td></tr>'
+      ).join("") || '<tr><td colspan="5">No deliverables checked.</td></tr>';
+      const hasFail = gate.some(g => g.status === "FAIL");
+      const rBtn = document.getElementById("repairBtn");
+      rBtn.disabled = !hasFail;
+      rBtn.textContent = "Trigger Repair Round [" + REPAIR_ROUND + "]";
+
+      // Artifacts
       const arts = d.artifacts || {};
       const keys = Object.keys(arts);
-      document.getElementById("artCount").textContent = keys.length;
-      const artEl = document.getElementById("vArt");
-      artEl.innerHTML = keys.length
-        ? keys.map(k => '<div style="margin-bottom:10px;"><div style="font-size:12px;color:#7dd3fc;margin-bottom:4px;font-family:monospace;">' + esc(k) + '</div><pre class="raw">' + esc(arts[k]) + '</pre></div>').join("")
-        : '<div class="note">No artifacts written in this run.</div>';
+      document.getElementById("artCount").textContent = keys.length + " file(s)";
+      document.getElementById("artifactsList").innerHTML = keys.map(k =>
+        '<div style="margin-bottom:8px;"><div class="row" style="justify-content:space-between;"><strong style="font-size:12px;color:#7dd3fc;">' + esc(k) + '</strong>' +
+        '<div class="row"><button class="btn sec" onclick="toggleArt(this)">View</button><button class="btn warn" onclick="triggerRepair()">Fix</button></div></div>' +
+        '<pre class="raw hidden">' + esc(arts[k]) + '</pre></div>'
+      ).join("") || '<div style="font-size:12px;color:var(--muted);">No files written.</div>';
 
-      document.getElementById("vRaw").textContent = JSON.stringify(d, null, 2);
+      // Pareto plot
+      const maxCost = Math.max(0.01, ...HISTORY.map(x => x.cost_usd || 0));
+      document.getElementById("paretoPoints").innerHTML = HISTORY.map((x, i) => {
+        const cx = 45 + ((x.cost_usd || 0) / maxCost) * 340;
+        const cy = 175 - (x.score || 0) * 150;
+        const fill = (x.score || 0) >= 1 ? "#10b981" : "#ef4444";
+        return '<circle cx="' + cx.toFixed(1) + '" cy="' + cy.toFixed(1) + '" r="5" fill="' + fill + '"><title>' + esc(x.scenario) + ' ($' + x.cost_usd + ', score=' + x.score + ')</title></circle>';
+      }).join("");
     }
 
-    async function runMock(name) {
-      document.getElementById("kStatus").textContent = "RUN...";
-      document.getElementById("kStatus").className = "v warn";
-      const r = await fetch("/api/run_scenario", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ scenario: name }) });
-      renderResult(await r.json());
+    function toggleArt(btn) {
+      btn.closest("div").parentElement.nextElementSibling.classList.toggle("hidden");
+    }
+
+    async function runSelectedTask() {
+      const t = TASKS[Number(document.getElementById("taskSelect").value || 0)];
+      if (!t || !t.scenario) { return runLiveCustom(); }
+      const r = await fetch("/api/run_scenario", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ scenario: t.scenario }) });
+      renderRun(await r.json());
+    }
+
+    async function triggerRepair() {
+      if (!LAST_RUN) return;
+      document.getElementById("gateNote").textContent = "Running repair round " + REPAIR_ROUND + "...";
+      REPAIR_ROUND += 1;
+      await runSelectedTask();
+      document.getElementById("gateNote").textContent = "Repair round completed — gate re-evaluated.";
     }
 
     async function detectModels() {
-      const p = document.getElementById("probeStatus");
-      p.textContent = "Probing...";
-      const r = await fetch("/api/probe_models", {
+      const r = await fetch("/api/probe_models", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ base_url: document.getElementById("liveUrl").value, api_key: "" }) });
+      const d = await r.json();
+      if (d.ok && d.models.length) document.getElementById("liveModel").value = d.models[0];
+    }
+
+    async function runLiveCustom() {
+      const r = await fetch("/api/run_live", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ base_url: document.getElementById("liveUrl").value, api_key: document.getElementById("liveKey").value })
+        body: JSON.stringify({
+          base_url: document.getElementById("liveUrl").value,
+          model_name: document.getElementById("liveModel").value,
+          api_key: "",
+          instruction: document.getElementById("livePrompt").value,
+          max_rounds: 12,
+          enable_critic: true,
+          enable_survey: true
+        })
       });
-      const d = await r.json();
-      if (d.ok && d.models.length) {
-        document.getElementById("liveModel").value = d.models[0];
-        p.textContent = "Found " + d.models.length + " model(s): " + d.models.slice(0, 3).join(", ");
-      } else {
-        p.textContent = d.error || "No models found at endpoint";
-      }
+      renderRun(await r.json());
     }
 
-    async function runLive() {
-      const btn = document.getElementById("liveRunBtn");
-      btn.disabled = true;
-      document.getElementById("kStatus").textContent = "LIVE...";
-      document.getElementById("kStatus").className = "v warn";
-      try {
-        const r = await fetch("/api/run_live", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            base_url: document.getElementById("liveUrl").value,
-            model_name: document.getElementById("liveModel").value,
-            api_key: document.getElementById("liveKey").value,
-            max_rounds: Number(document.getElementById("liveRounds").value || 12),
-            enable_critic: document.getElementById("liveCritic").checked,
-            enable_survey: document.getElementById("liveSurvey").checked,
-            instruction: document.getElementById("livePrompt").value
-          })
-        });
-        renderResult(await r.json());
-      } finally {
-        btn.disabled = false;
-      }
-    }
-
-    function loadPreset() {
-      document.getElementById("calcArgs").value = JSON.stringify(PRESETS[document.getElementById("calcTool").value], null, 2);
-    }
-
-    function toggleCalcRaw() {
-      document.getElementById("calcRaw").classList.toggle("hidden");
-    }
-
+    function loadPreset() { document.getElementById("calcArgs").value = JSON.stringify(PRESETS[document.getElementById("calcTool").value], null, 2); }
     async function runTool() {
-      const t = document.getElementById("calcTool").value;
-      const cardsEl = document.getElementById("calcCards");
-      const rawEl = document.getElementById("calcRaw");
-      try {
-        const args = JSON.parse(document.getElementById("calcArgs").value);
-        const r = await fetch("/api/tool", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ tool: t, args }) });
-        const d = await r.json();
-        rawEl.textContent = JSON.stringify(d, null, 2);
-        const res = d.result || {};
-        cardsEl.innerHTML = Object.entries(res).map(([k, v]) =>
-          '<div class="kv"><div class="k">' + esc(k) + '</div><div class="v">' + esc(typeof v === "object" ? JSON.stringify(v) : v) + '</div></div>'
-        ).join("");
-      } catch (err) {
-        cardsEl.innerHTML = '<div class="kv"><div class="k">error</div><div class="v err">' + esc(err) + '</div></div>';
-      }
+      const r = await fetch("/api/tool", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ tool: document.getElementById("calcTool").value, args: JSON.parse(document.getElementById("calcArgs").value) }) });
+      document.getElementById("calcOut").textContent = JSON.stringify((await r.json()).result, null, 2);
     }
 
     async function checkHealth() {
-      try {
-        const r = await fetch("/api/health");
-        const d = await r.json();
-        document.getElementById("healthBadge").textContent = "Online · " + d.sci_count + " sci + " + d.total_count + " total tools";
-      } catch (e) {
-        document.getElementById("healthBadge").textContent = "Offline";
-      }
+      const r = await fetch("/api/health");
+      const d = await r.json();
+      document.getElementById("healthBadge").textContent = "Online · " + d.sci_count + " sci + " + d.total_count + " total tools";
     }
 
     loadPreset();
     checkHealth();
-    runTool();
+    loadArtifactsTasks();
   </script>
 </body>
 </html>
@@ -739,59 +830,45 @@ class CockpitHandler(BaseHTTPRequestHandler):
         if self.path == "/api/health":
             tools = sorted(_REG.list_tools().keys())
             sci_count = sum(1 for t in tools if t.startswith("sci_"))
-            self._send(HTTPStatus.OK, "application/json", json.dumps({"ok": True, "sci_count": sci_count, "total_count": len(tools), "tools": tools}).encode("utf-8"))
+            self._send(HTTPStatus.OK, "application/json", json.dumps({"ok": True, "sci_count": sci_count, "total_count": len(tools)}).encode("utf-8"))
+            return
+        if self.path == "/api/artifacts":
+            self._send(HTTPStatus.OK, "application/json", json.dumps(_load_artifacts_tasks()).encode("utf-8"))
             return
         self._send(HTTPStatus.NOT_FOUND, "application/json", b'{"error":"not found"}')
 
     def do_POST(self) -> None:
         length = int(self.headers.get("Content-Length", "0"))
         raw = self.rfile.read(length) if length else b"{}"
-        try:
-            body = json.loads(raw.decode("utf-8"))
-        except json.JSONDecodeError as exc:
-            self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
-            return
+        body = json.loads(raw.decode("utf-8")) if raw else {}
 
         if self.path == "/api/tool":
-            tool = str(body.get("tool") or "")
-            args = body.get("args") or {}
-            res = asyncio.run(_REG.call(tool, args))
-            self._send(HTTPStatus.OK, "application/json", json.dumps({"tool": tool, "result": res}, indent=2).encode("utf-8"))
+            res = asyncio.run(_REG.call(str(body.get("tool") or ""), body.get("args") or {}))
+            self._send(HTTPStatus.OK, "application/json", json.dumps({"result": res}).encode("utf-8"))
             return
-
         if self.path == "/api/run_scenario":
-            scenario = str(body.get("scenario") or "scientific_calc_flow")
-            try:
-                res = asyncio.run(_run_mock(scenario))
-                self._send(HTTPStatus.OK, "application/json", json.dumps(res).encode("utf-8"))
-            except Exception as exc:  # noqa: BLE001
-                self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"passed": False, "error": str(exc)}).encode("utf-8"))
+            res = asyncio.run(_run_mock(str(body.get("scenario") or "scientific_calc_flow")))
+            self._send(HTTPStatus.OK, "application/json", json.dumps(res).encode("utf-8"))
             return
-
         if self.path == "/api/probe_models":
             try:
                 res = _probe_models(str(body.get("base_url") or ""), str(body.get("api_key") or ""))
-                self._send(HTTPStatus.OK, "application/json", json.dumps(res).encode("utf-8"))
             except Exception as exc:  # noqa: BLE001
-                self._send(HTTPStatus.OK, "application/json", json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}).encode("utf-8"))
+                res = {"ok": False, "error": str(exc)}
+            self._send(HTTPStatus.OK, "application/json", json.dumps(res).encode("utf-8"))
             return
-
         if self.path == "/api/run_live":
-            try:
-                res = asyncio.run(_run_live_agent(
-                    base_url=str(body.get("base_url") or ""),
-                    model_name=str(body.get("model_name") or ""),
-                    api_key=str(body.get("api_key") or ""),
-                    instruction=str(body.get("instruction") or ""),
-                    max_rounds=int(body.get("max_rounds") or 12),
-                    enable_critic=bool(body.get("enable_critic")),
-                    enable_survey=bool(body.get("enable_survey")),
-                ))
-                self._send(HTTPStatus.OK, "application/json", json.dumps(res).encode("utf-8"))
-            except Exception as exc:  # noqa: BLE001
-                self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"passed": False, "error": str(exc)}).encode("utf-8"))
+            res = asyncio.run(_run_live_agent(
+                base_url=str(body.get("base_url") or ""),
+                model_name=str(body.get("model_name") or ""),
+                api_key=str(body.get("api_key") or ""),
+                instruction=str(body.get("instruction") or ""),
+                max_rounds=int(body.get("max_rounds") or 12),
+                enable_critic=bool(body.get("enable_critic")),
+                enable_survey=bool(body.get("enable_survey")),
+            ))
+            self._send(HTTPStatus.OK, "application/json", json.dumps(res).encode("utf-8"))
             return
-
         self._send(HTTPStatus.NOT_FOUND, "application/json", b'{"error":"not found"}')
 
     def log_message(self, *args: Any) -> None:
@@ -801,7 +878,7 @@ class CockpitHandler(BaseHTTPRequestHandler):
 def main() -> None:
     port = int(os.environ.get("WEB_TESTER_PORT") or find_free_port(8788))
     server = ThreadingHTTPServer(("127.0.0.1", port), CockpitHandler)
-    print(f"Universal NexusLLM Agent Studio listening on http://127.0.0.1:{port}", flush=True)
+    print(f"PLE Competition Agent Studio listening on http://127.0.0.1:{port}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
