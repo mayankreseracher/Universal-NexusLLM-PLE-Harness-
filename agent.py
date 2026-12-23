@@ -52,11 +52,29 @@ CallToolFn = Callable[[str, Dict[str, Any]], Awaitable[Dict[str, Any]]]
 
 PROTOCOL_TOOLS = frozenset({"exec", "read_file", "write_file", "http"})
 HIDDEN_LOCAL_TOOLS = frozenset({"model_query", "file_read", "file_write", "file_list", "file_glob", "command_run", "command_which"})
+DOMAIN_STUB_TOOLS = frozenset({
+    "shear_wall_calc",
+    "footing_settlement_calc",
+    "cost_estimate_civil",
+    "unit_convert_and_check",
+    "robotics_dynamics_check",
+})
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
 
 DEFAULT_MAX_ROUNDS = int(os.environ.get("PLE_MAX_ROUNDS", "120"))
 DEFAULT_MAX_TOOL_RESULT_CHARS = int(os.environ.get("PLE_MAX_TOOL_RESULT_CHARS", "40000"))
 DEFAULT_MAX_CONTEXT_CHARS = int(os.environ.get("PLE_MAX_CONTEXT_CHARS", "320000"))
 DEFAULT_MAX_VERIFY_NUDGES = int(os.environ.get("PLE_MAX_VERIFY_NUDGES", "2"))
+DEFAULT_ENABLE_DOMAIN_STUBS = _env_flag("PLE_ENABLE_DOMAIN_STUBS", default=True)
+DEFAULT_ENABLE_SURVEY = _env_flag("PLE_WORKSPACE_SURVEY", default=False)
+DEFAULT_ENABLE_CRITIC = _env_flag("PLE_ENABLE_CRITIC", default=False)
 
 _OPEN_TAG = "<tool_call>"
 _CLOSE_TAG = "</tool_call>"
@@ -262,6 +280,7 @@ def compact_messages(
 def _build_openai_tool_defs(
     registry: Any,
     has_mcp: bool,
+    include_domain_stubs: bool = DEFAULT_ENABLE_DOMAIN_STUBS,
 ) -> List[Dict[str, Any]]:
     """Build OpenAI Chat Completions `tools` definitions."""
     defs: List[Dict[str, Any]] = [
@@ -381,13 +400,16 @@ def _build_openai_tool_defs(
         for name, meta in registry.list_tools().items():
             if name in HIDDEN_LOCAL_TOOLS or name in PROTOCOL_TOOLS:
                 continue
+            if not include_domain_stubs and name in DOMAIN_STUB_TOOLS:
+                continue
             schema = (meta or {}).get("inputSchema") or {"type": "object", "properties": {}}
+            desc = "Exact scientific/math/unit/ODE/uncertainty tool." if name.startswith("sci_") else f"Helper tool: {name}"
             defs.append(
                 {
                     "type": "function",
                     "function": {
                         "name": name,
-                        "description": f"Local engineering helper tool: {name}",
+                        "description": desc,
                         "parameters": schema,
                     },
                 }
@@ -409,6 +431,9 @@ class PLEAgent:
         max_verify_nudges: int = DEFAULT_MAX_VERIFY_NUDGES,
         model_client: Optional[ModelClient] = None,
         enable_verify_gate: bool = True,
+        enable_domain_stubs: Optional[bool] = None,
+        enable_workspace_survey: Optional[bool] = None,
+        enable_critic_pass: Optional[bool] = None,
     ) -> None:
         self.tool_registry = tool_registry
         self._external_call_tool = call_tool
@@ -418,6 +443,21 @@ class PLEAgent:
         self.max_verify_nudges = max_verify_nudges
         self._model_client = model_client
         self.enable_verify_gate = enable_verify_gate
+        self.enable_domain_stubs = (
+            _env_flag("PLE_ENABLE_DOMAIN_STUBS", default=True)
+            if enable_domain_stubs is None
+            else enable_domain_stubs
+        )
+        self.enable_workspace_survey = (
+            _env_flag("PLE_WORKSPACE_SURVEY", default=False)
+            if enable_workspace_survey is None
+            else enable_workspace_survey
+        )
+        self.enable_critic_pass = (
+            _env_flag("PLE_ENABLE_CRITIC", default=False)
+            if enable_critic_pass is None
+            else enable_critic_pass
+        )
 
     async def run(
         self,
@@ -620,6 +660,95 @@ class PLEAgent:
                 parts.append(f"\nFiles written during session:\n{artifact_list}")
         return "\n\n".join(parts)
 
+    async def _run_workspace_survey(self, session: TaskSession) -> str:
+        """Run one compact exec survey to map files and installed engineering packages."""
+        cmd = (
+            "ls -la && echo '---FILES---' && find . -maxdepth 3 -not -path '*/.*' -printf '%p (%s B)\\n' 2>/dev/null | head -n 60 "
+            "&& echo '---LIBS---' && python3 -c \""
+            "import importlib.util as u; "
+            "libs=['numpy','scipy','sympy','pandas','pypdf','pdfplumber','openpyxl','ifcopenshell','ezdxf','matplotlib']; "
+            "print(','.join(x for x in libs if u.find_spec(x)) or 'stdlib-only')\" 2>/dev/null || true"
+        )
+        res = await session.exec(cmd, timeout_sec=20.0)
+        if not res.get("ok"):
+            return ""
+        out = str(res.get("output") or "").strip()
+        if not out:
+            return ""
+        await session.send_log(f"Workspace survey captured ({len(out)} chars)")
+        return truncate_head_tail(out, 4000, label="workspace_survey")
+
+    async def _run_critic_pass(
+        self,
+        model_client: ModelClient,
+        session: TaskSession,
+        instruction: str,
+        files_written: Dict[str, Optional[str]],
+        ledger: EngineeringTwinLedger,
+    ) -> Optional[List[str]]:
+        """Fresh-context independent critic auditing deliverables against the verbatim prompt."""
+        if not files_written:
+            return None
+        previews: List[str] = []
+        total_chars = 0
+        for path, content in files_written.items():
+            if not isinstance(content, str):
+                previews.append(f"### {path} (binary/large, not inlined)")
+                continue
+            chunk = truncate_head_tail(content, 6000, label=path)
+            if total_chars + len(chunk) > 24000:
+                previews.append(f"### {path} (omitted from critic preview: budget reached)")
+                continue
+            previews.append(f"### {path}\n```\n{chunk}\n```")
+            total_chars += len(chunk)
+
+        critic_messages = [
+            {
+                "role": "system",
+                "content": (
+                    "You are an independent strict engineering reviewer auditing deliverables "
+                    "against a task specification. Respond ONLY with JSON: "
+                    '{"verdict": "PASS" | "REVISE", "issues": ["specific actionable defect"]}.'
+                ),
+            },
+            {
+                "role": "user",
+                "content": (
+                    f"TASK INSTRUCTION:\n{instruction}\n\n"
+                    f"DELIVERABLE LEDGER:\n{ledger.render_compact_summary()}\n\n"
+                    "WRITTEN ARTIFACTS:\n" + "\n\n".join(previews) + "\n\n"
+                    "Check: (1) all requested files present, (2) governing codes/units/assumptions explicit, "
+                    "(3) safety/physical plausibility, (4) no contradictions or missing requirements."
+                ),
+            },
+        ]
+        try:
+            res = await model_client.chat(messages=critic_messages, temperature=0.0, max_tokens=1024)
+            if not isinstance(res, dict) or not res.get("ok"):
+                return None
+            usage = res.get("usage") or {}
+            await session.send_usage(
+                model=str(res.get("model") or os.environ.get("MODEL_NAME", "unknown")),
+                input_tokens=int(usage.get("input_tokens") or 0),
+                output_tokens=int(usage.get("output_tokens") or 0),
+                cache_read_tokens=int(usage.get("cache_read_tokens") or 0),
+            )
+            txt = str(res.get("completion") or "").strip()
+            s_idx = txt.find("{")
+            e_idx = txt.rfind("}")
+            if s_idx == -1 or e_idx <= s_idx:
+                return None
+            parsed = json.loads(txt[s_idx : e_idx + 1])
+            if str(parsed.get("verdict", "")).upper() == "REVISE":
+                issues = [str(i) for i in (parsed.get("issues") or []) if str(i).strip()]
+                if issues:
+                    await session.send_log(f"Fresh-context critic flagged {len(issues)} issue(s)")
+                    return issues[:8]
+            return None
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Critic pass skipped due to error: %s", exc)
+            return None
+
     async def run_session(self, session: TaskSession) -> str:
         """Execute a complete PLE task over a validated TaskSession."""
         start = time.monotonic()
@@ -636,8 +765,18 @@ class PLEAgent:
         if session.mcp_servers:
             mcp_clients, mcp_summary = await self._discover_mcp(session)
 
+        survey_block = ""
+        if self.enable_workspace_survey:
+            survey_text = await self._run_workspace_survey(session)
+            if survey_text:
+                survey_block = f"\n\nINITIAL WORKSPACE SURVEY:\n{survey_text}"
+
         system_prompt = self._build_system_prompt(session.workdir, mcp_summary, session.limits)
-        tool_defs = _build_openai_tool_defs(self.tool_registry, has_mcp=bool(mcp_clients))
+        tool_defs = _build_openai_tool_defs(
+            self.tool_registry,
+            has_mcp=bool(mcp_clients),
+            include_domain_stubs=self.enable_domain_stubs,
+        )
 
         messages: List[Dict[str, Any]] = [
             {"role": "system", "content": system_prompt},
@@ -645,9 +784,9 @@ class PLEAgent:
                 "role": "user",
                 "content": (
                     f"TASK INSTRUCTION:\n{session.instruction}\n\n"
-                    f"WORK DIRECTORY: {session.workdir}\n"
-                    "Start by inspecting the workspace and reading input files/specs before calculating. "
-                    "Compute and verify all engineering values with tools or Python scripts via exec. "
+                    f"WORK DIRECTORY: {session.workdir}{survey_block}\n\n"
+                    "Start by reading relevant input files/specs before calculating. "
+                    "Compute and verify all engineering values rigorously. "
                     "When every required deliverable is written and verified, call `finish` with a thorough engineering summary."
                 ),
             },
@@ -657,6 +796,7 @@ class PLEAgent:
         files_written: Dict[str, Optional[str]] = {}
         ledger = EngineeringTwinLedger(session.session_id, session.workdir)
         verify_nudges = 0
+        critic_done = False
         no_tool_nudges = 0
         wrapup_sent = False
         round_idx = 0
@@ -786,57 +926,80 @@ class PLEAgent:
                 finish_requested: Optional[str] = None
                 xml_results: List[Dict[str, Any]] = []
 
-                for call in calls:
-                    cid = str(call.get("id") or uuid.uuid4().hex[:16])
-                    tname = str(call.get("tool") or "")
-                    targs = call.get("args") or {}
+                # Partition non-finish calls (run in parallel, bounded by TaskSession's semaphore <= 8)
+                # from finish calls (evaluated strictly after writes in this turn complete).
+                work_calls = [c for c in calls if str(c.get("tool") or "") != "finish"]
+                finish_calls = [c for c in calls if str(c.get("tool") or "") == "finish"]
 
+                async def _dispatch_one(call: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
                     if call.get("parse_error"):
-                        result: Dict[str, Any] = {"ok": False, "error": call["parse_error"]}
-                    elif tname == "finish":
-                        finish_requested = str(targs.get("final_message") or assistant_text or "Task completed.")
-                        if self.enable_verify_gate and verify_nudges < self.max_verify_nudges:
-                            failures = self._run_artifact_verification(files_written, ledger=ledger)
-                            if failures:
-                                finish_requested = None
-                                verify_nudges += 1
-                                result = {
-                                    "ok": False,
-                                    "verification_failed": True,
-                                    "issues": failures,
-                                    "instruction": "Fix all issues above, rewrite the artifact(s), and call finish again.",
-                                }
-                                await session.send_log(
-                                    f"finish blocked by verification ({len(failures)} issue(s), nudge {verify_nudges}/{self.max_verify_nudges})"
-                                )
-                            else:
-                                result = {"ok": True, "status": "finishing"}
-                        else:
-                            result = {"ok": True, "status": "finishing"}
-                    else:
-                        result = await self._execute_tool(
+                        return call, {"ok": False, "error": call["parse_error"]}
+                    res = await self._execute_tool(
+                        session=session,
+                        mcp_clients=mcp_clients,
+                        tool_name=str(call.get("tool") or ""),
+                        args=call.get("args") or {},
+                        files_read=files_read,
+                        files_written=files_written,
+                        ledger=ledger,
+                        round_idx=round_idx,
+                    )
+                    return call, res
+
+                work_outcomes: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+                if len(work_calls) > 1:
+                    work_outcomes = list(await asyncio.gather(*(_dispatch_one(c) for c in work_calls)))
+                elif len(work_calls) == 1:
+                    work_outcomes = [await _dispatch_one(work_calls[0])]
+
+                finish_outcomes: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+                for call in finish_calls:
+                    targs = call.get("args") or {}
+                    finish_requested = str(targs.get("final_message") or assistant_text or "Task completed.")
+                    if self.enable_verify_gate and verify_nudges < self.max_verify_nudges:
+                        failures = self._run_artifact_verification(files_written, ledger=ledger)
+                        if failures:
+                            finish_requested = None
+                            verify_nudges += 1
+                            finish_outcomes.append((call, {
+                                "ok": False,
+                                "verification_failed": True,
+                                "issues": failures,
+                                "instruction": "Fix all issues above, rewrite the artifact(s), and call finish again.",
+                            }))
+                            await session.send_log(
+                                f"finish blocked by verification ({len(failures)} issue(s), nudge {verify_nudges}/{self.max_verify_nudges})"
+                            )
+                            continue
+                    if self.enable_critic_pass and not critic_done and finish_requested is not None:
+                        critic_done = True
+                        critic_issues = await self._run_critic_pass(
+                            model_client=model_client,
                             session=session,
-                            mcp_clients=mcp_clients,
-                            tool_name=tname,
-                            args=targs,
-                            files_read=files_read,
+                            instruction=session.instruction,
                             files_written=files_written,
                             ledger=ledger,
-                            round_idx=round_idx,
                         )
+                        if critic_issues:
+                            finish_requested = None
+                            finish_outcomes.append((call, {
+                                "ok": False,
+                                "critic_revision_required": True,
+                                "issues": critic_issues,
+                                "instruction": "Address every issue flagged by the independent reviewer, update the deliverables, and call finish again.",
+                            }))
+                            continue
+                    finish_outcomes.append((call, {"ok": True, "status": "finishing"}))
 
+                for call, result in work_outcomes + finish_outcomes:
+                    cid = str(call.get("id") or uuid.uuid4().hex[:16])
+                    tname = str(call.get("tool") or "")
                     raw_serialized = json.dumps(result, ensure_ascii=False, indent=2)
                     was_truncated = len(raw_serialized) > self.max_tool_result_chars
                     serialized = truncate_head_tail(raw_serialized, self.max_tool_result_chars, label=f"{tname} result")
 
                     if used_native:
-                        messages.append(
-                            {
-                                "role": "tool",
-                                "tool_call_id": cid,
-                                "content": serialized,
-                            }
-                        )
+                        messages.append({"role": "tool", "tool_call_id": cid, "content": serialized})
                     else:
                         xml_results.append({"id": cid, "tool": tname, "result": serialized if was_truncated else result})
 
@@ -898,7 +1061,10 @@ class PLEAgent:
         local_tools = []
         if self.tool_registry is not None and hasattr(self.tool_registry, "list_tools"):
             local_tools = [
-                n for n in self.tool_registry.list_tools() if n not in HIDDEN_LOCAL_TOOLS and n not in PROTOCOL_TOOLS
+                n for n in self.tool_registry.list_tools()
+                if n not in HIDDEN_LOCAL_TOOLS
+                and n not in PROTOCOL_TOOLS
+                and (self.enable_domain_stubs or n not in DOMAIN_STUB_TOOLS)
             ]
         local_list = ", ".join(local_tools) if local_tools else "none"
 

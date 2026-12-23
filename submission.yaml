@@ -1,4 +1,4 @@
-# PLE Agent Harness — submission metadata (official format)
+# PLE Agent Harness — model, install, and serve configuration
 
 name: universal-nexusllm-ple-harness
 model_api: google-cloud/claude-opus-5-5
@@ -10,3 +10,7 @@ env:
   LOG_LEVEL: "info"
   PLE_MAX_ROUNDS: "120"
   PLE_MAX_TOKENS: "16384"
+  PLE_PROMPT_CACHE: "1"
+  PLE_WORKSPACE_SURVEY: "1"
+  PLE_ENABLE_CRITIC: "1"
+  PLE_ENABLE_DOMAIN_STUBS: "0"

@@ -22,6 +22,8 @@ if _HARNESS_DIR.name != "ple_harness" and str(_HARNESS_DIR) not in sys.path:
 
 try:
     from ple_harness.agent import (
+        PLEAgent,
+        _build_openai_tool_defs,
         compact_messages,
         is_unambiguous_done,
         parse_xml_tool_calls,
@@ -29,7 +31,7 @@ try:
     from ple_harness.mcp_tools import MCPToolRegistry
     from ple_harness.mcp_tools.engineering_tools import register_engineering_tools
     from ple_harness.mcp_tools.file_tools import register_file_tools
-    from ple_harness.mcp_tools.model_tools import ModelClient, resolve_chat_endpoint
+    from ple_harness.mcp_tools.model_tools import ModelClient, resolve_backend, resolve_chat_endpoint
     from ple_harness.mcp_tools.scientific_calc import register_scientific_tools
     from ple_harness.protocol import (
         MAX_FILE_BYTES,
@@ -51,6 +53,8 @@ try:
     )
 except ImportError:
     from agent import (  # type: ignore[no-redef]
+        PLEAgent,
+        _build_openai_tool_defs,
         compact_messages,
         is_unambiguous_done,
         parse_xml_tool_calls,
@@ -58,7 +62,7 @@ except ImportError:
     from mcp_tools import MCPToolRegistry  # type: ignore[no-redef]
     from mcp_tools.engineering_tools import register_engineering_tools  # type: ignore[no-redef]
     from mcp_tools.file_tools import register_file_tools  # type: ignore[no-redef]
-    from mcp_tools.model_tools import ModelClient, resolve_chat_endpoint  # type: ignore[no-redef]
+    from mcp_tools.model_tools import ModelClient, resolve_backend, resolve_chat_endpoint  # type: ignore[no-redef]
     from mcp_tools.scientific_calc import register_scientific_tools  # type: ignore[no-redef]
     from protocol import (  # type: ignore[no-redef]
         MAX_FILE_BYTES,
@@ -462,3 +466,161 @@ def test_scientific_calculator_suite():
         assert unc["ci_95"][0] < 20.0 < unc["ci_95"][1]
 
     asyncio.run(_run())
+
+
+def test_anthropic_native_caching_thinking_and_tool_use():
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((str(request.url), json.loads(request.content.decode())))
+        return httpx.Response(
+            200,
+            json={
+                "model": "claude-opus-5-5",
+                "stop_reason": "tool_use",
+                "content": [
+                    {"type": "text", "text": "Checking unit conversion."},
+                    {"type": "tool_use", "id": "tu_1", "name": "sci_dimensional_check", "input": {"value": 36, "from_unit": "km/h", "to_unit": "m/s"}},
+                ],
+                "usage": {"input_tokens": 200, "output_tokens": 40, "cache_read_input_tokens": 150},
+            },
+        )
+
+    async def _run():
+        client = ModelClient(max_retries=1)
+        client._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        try:
+            with patch.dict(
+                os.environ,
+                {
+                    "ANTHROPIC_BASE_URL": "https://proxy.example",
+                    "ANTHROPIC_API_KEY": "sk-test",
+                    "PLE_PROMPT_CACHE": "1",
+                    "PLE_THINKING_BUDGET": "2048",
+                },
+                clear=True,
+            ):
+                backend, url, _ = resolve_backend()
+                assert backend == "anthropic"
+                assert url == "https://proxy.example/v1/messages"
+                res = await client.chat(
+                    messages=[{"role": "system", "content": "SYS"}, {"role": "user", "content": "HI"}],
+                    tools=[{"type": "function", "function": {"name": "exec", "description": "run", "parameters": {"type": "object"}}}],
+                    max_tokens=8192,
+                )
+            return res
+        finally:
+            await client.aclose()
+
+    res = asyncio.run(_run())
+    assert res["backend"] == "anthropic"
+    assert res["usage"]["cache_read_tokens"] == 150
+    assert res["tool_calls"][0]["tool"] == "sci_dimensional_check"
+    sent_url, sent_body = seen[0]
+    assert sent_url.endswith("/v1/messages")
+    assert sent_body["system"][0]["cache_control"] == {"type": "ephemeral"}
+    assert sent_body["tools"][-1]["cache_control"] == {"type": "ephemeral"}
+    assert sent_body["thinking"] == {"type": "enabled", "budget_tokens": 2048}
+
+
+def test_trimmed_schemas_and_critic_pass_and_parallel_exec():
+    reg = MCPToolRegistry()
+    register_engineering_tools(reg, ".")
+    register_scientific_tools(reg)
+
+    lean_names = {t["function"]["name"] for t in _build_openai_tool_defs(reg, has_mcp=False, include_domain_stubs=False)}
+    assert "shear_wall_calc" not in lean_names
+    assert "robotics_dynamics_check" not in lean_names
+    assert "sci_solve_ode" in lean_names
+    assert "exec" in lean_names
+
+    class _FakeModel:
+        def __init__(self):
+            self.calls = 0
+
+        async def chat(self, messages, tools=None, temperature=0.2, max_tokens=None):
+            self.calls += 1
+            if self.calls == 1:
+                # Parallel two tool calls (two writes) in one turn
+                return {
+                    "ok": True,
+                    "model": "fake",
+                    "completion": "",
+                    "tool_calls": [
+                        {"id": "p1", "tool": "write_file", "args": {"path": "a.txt", "content": "alpha"}},
+                        {"id": "p2", "tool": "write_file", "args": {"path": "b.txt", "content": "beta"}},
+                    ],
+                    "usage": {"input_tokens": 10, "output_tokens": 10, "cache_read_tokens": 0},
+                }
+            if self.calls == 2:
+                return {
+                    "ok": True,
+                    "model": "fake",
+                    "completion": "",
+                    "tool_calls": [{"id": "f1", "tool": "finish", "args": {"final_message": "done"}}],
+                    "usage": {"input_tokens": 10, "output_tokens": 5, "cache_read_tokens": 0},
+                }
+            if self.calls == 3:
+                # Fresh-context critic call!
+                assert "independent strict engineering reviewer" in messages[0]["content"]
+                return {
+                    "ok": True,
+                    "model": "fake",
+                    "completion": '{"verdict": "REVISE", "issues": ["Missing unit on b.txt"]}',
+                    "tool_calls": [],
+                    "usage": {"input_tokens": 10, "output_tokens": 5, "cache_read_tokens": 0},
+                }
+            if self.calls == 4:
+                return {
+                    "ok": True,
+                    "model": "fake",
+                    "completion": "",
+                    "tool_calls": [{"id": "w3", "tool": "write_file", "args": {"path": "b.txt", "content": "beta kN"}}],
+                    "usage": {"input_tokens": 10, "output_tokens": 5, "cache_read_tokens": 0},
+                }
+            return {
+                "ok": True,
+                "model": "fake",
+                "completion": "",
+                "tool_calls": [{"id": "f2", "tool": "finish", "args": {"final_message": "Revised b.txt with units."}}],
+                "usage": {"input_tokens": 10, "output_tokens": 5, "cache_read_tokens": 0},
+            }
+
+        async def aclose(self):
+            pass
+
+    async def _run():
+        fm = _FakeModel()
+        agent = PLEAgent(
+            tool_registry=reg,
+            model_client=fm,
+            enable_domain_stubs=False,
+            enable_workspace_survey=True,
+            enable_critic_pass=True,
+        )
+        sent = []
+        try:
+            from ple_harness.protocol import TaskSession as TS
+        except ImportError:
+            from protocol import TaskSession as TS  # type: ignore[no-redef]
+        session_box = {}
+
+        async def _send_raw(encoded):
+            obj = json.loads(encoded)
+            sent.append(obj)
+            if obj.get("type") in ("exec", "write_file"):
+                asyncio.get_running_loop().call_soon(
+                    session_box["s"].handle_result,
+                    {"type": "result", "id": obj["id"], "ok": True, "result": {"exit_code": 0, "output": "numpy", "size": 5}},
+                )
+
+        ts = TS(_send_raw, "s-critic", "Write a.txt and b.txt with units.", "/workspace")
+        session_box["s"] = ts
+        final_msg = await agent.run_session(ts)
+        return final_msg, sent
+
+    final_msg, sent = asyncio.run(_run())
+    assert "Revised b.txt" in final_msg
+    assert any(m.get("type") == "exec" for m in sent)  # workspace survey executed
+    assert sum(1 for m in sent if m.get("type") == "write_file") == 3
+    assert any("critic flagged" in m.get("text", "").lower() for m in sent if m.get("type") == "log")

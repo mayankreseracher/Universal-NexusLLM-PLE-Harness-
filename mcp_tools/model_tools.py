@@ -1,15 +1,17 @@
-"""Foundation model query client & MCP tool for the PLE agent harness.
+"""Dual-API foundation model client for the PLE agent harness.
 
-Supports:
-  - Official PLE gateway env vars: MODEL_BASE_URL / OPENAI_BASE_URL (ending in /v1),
-    MODEL_API_KEY / OPENAI_API_KEY, MODEL_NAME
-  - Explicit full endpoint override via MODEL_ENDPOINT
-  - Multi-turn `messages` arrays + native OpenAI `tools`/`tool_calls`
-  - Automatic URL normalization (appends /chat/completions when given a /v1 base URL)
-  - Exponential backoff retries with jitter on HTTP 429/5xx and transient network errors
-  - Graceful HTTP 400 recovery for models that reject `temperature`, `max_tokens`, or `tools`
-  - Token usage extraction (including prompt-cache read tokens) for `usage` protocol frames
-  - Local stub fallback when no endpoint is configured (development only)
+Supports both:
+  1. Native Anthropic Messages API (`ANTHROPIC_BASE_URL` + `ANTHROPIC_API_KEY`)
+     with `cache_control: {"type": "ephemeral"}` prompt caching on system prompt
+     and tool schemas, plus optional thinking/effort configuration and automatic
+     HTTP 400 compatibility fallback.
+  2. OpenAI-Compatible Chat Completions (`MODEL_BASE_URL` / `OPENAI_BASE_URL` /
+     `MODEL_ENDPOINT`) — works with Vertex/LiteLLM proxies, Ollama, vLLM,
+     SGLang, llama.cpp, or custom fine-tuned models.
+
+Also features exponential backoff retries with jitter on HTTP 429/5xx,
+transient network recovery, and normalized token-usage reporting (including
+cache read tokens) for official PLE `usage` frames.
 """
 
 from __future__ import annotations
@@ -34,6 +36,41 @@ RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 DEFAULT_MAX_TOKENS = int(os.environ.get("PLE_MAX_TOKENS", "16384"))
 DEFAULT_TIMEOUT_SEC = float(os.environ.get("PLE_MODEL_TIMEOUT_SEC", "300.0"))
 DEFAULT_MAX_RETRIES = int(os.environ.get("PLE_MODEL_MAX_RETRIES", "5"))
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def resolve_backend() -> Tuple[str, Optional[str], str]:
+    """Return (backend_kind, endpoint_url, api_key).
+
+    backend_kind is one of: 'anthropic', 'openai', 'stub'.
+    """
+    prefer_anthropic = _env_flag("PLE_PREFER_ANTHROPIC", default=True)
+    anth_base = (os.environ.get("ANTHROPIC_BASE_URL") or "").strip().rstrip("/")
+    anth_key = (os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("MODEL_API_KEY") or "").strip()
+    if prefer_anthropic and anth_base and anth_key:
+        if anth_base.endswith("/v1/messages"):
+            return "anthropic", anth_base, anth_key
+        if anth_base.endswith("/v1"):
+            return "anthropic", f"{anth_base}/messages", anth_key
+        return "anthropic", f"{anth_base}/v1/messages", anth_key
+
+    openai_url, configured = resolve_chat_endpoint()
+    if configured and openai_url:
+        api_key = (
+            os.environ.get("MODEL_API_KEY")
+            or os.environ.get("OPENAI_API_KEY")
+            or os.environ.get("GOOGLE_API_KEY")
+            or ""
+        )
+        return "openai", openai_url, api_key
+
+    return "stub", None, ""
 
 
 def resolve_chat_endpoint() -> Tuple[Optional[str], bool]:
@@ -71,15 +108,14 @@ def _extract_text_content(content: Any) -> str:
         for item in content:
             if isinstance(item, str):
                 parts.append(item)
-            elif isinstance(item, dict):
-                if item.get("type") == "text" and isinstance(item.get("text"), str):
-                    parts.append(item["text"])
+            elif isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
+                parts.append(item["text"])
         return "\n".join(parts)
     return ""
 
 
 def _extract_usage(data: Dict[str, Any]) -> Dict[str, int]:
-    """Normalize OpenAI/Anthropic-via-proxy usage fields."""
+    """Normalize OpenAI / Anthropic usage fields."""
     usage = data.get("usage")
     if not isinstance(usage, dict):
         return {"input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0}
@@ -99,7 +135,7 @@ def _extract_usage(data: Dict[str, Any]) -> Dict[str, int]:
     }
 
 
-def _extract_tool_calls(message: Dict[str, Any]) -> List[Dict[str, Any]]:
+def _extract_openai_tool_calls(message: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Extract normalized tool calls from an OpenAI-style assistant message."""
     raw_calls = message.get("tool_calls")
     if not isinstance(raw_calls, list):
@@ -138,6 +174,154 @@ def _extract_tool_calls(message: Dict[str, Any]) -> List[Dict[str, Any]]:
     return parsed
 
 
+def _convert_to_anthropic_payload(
+    model_name: str,
+    messages: List[Dict[str, Any]],
+    tools: Optional[List[Dict[str, Any]]],
+    token_limit: int,
+    temperature: Optional[float],
+    enable_cache: bool,
+    thinking_budget: int,
+) -> Dict[str, Any]:
+    """Convert OpenAI-style messages/tools to native Anthropic Messages format."""
+    system_parts: List[str] = []
+    anth_msgs: List[Dict[str, Any]] = []
+
+    def _push_msg(role: str, blocks: List[Dict[str, Any]]) -> None:
+        if not blocks:
+            return
+        if anth_msgs and anth_msgs[-1]["role"] == role:
+            anth_msgs[-1]["content"].extend(blocks)
+        else:
+            anth_msgs.append({"role": role, "content": list(blocks)})
+
+    for m in messages:
+        role = m.get("role", "user")
+        content = m.get("content")
+        if role == "system":
+            txt = _extract_text_content(content)
+            if txt:
+                system_parts.append(txt)
+            continue
+
+        if role == "assistant":
+            blocks: List[Dict[str, Any]] = []
+            txt = _extract_text_content(content)
+            if txt:
+                blocks.append({"type": "text", "text": txt})
+            for tc in m.get("tool_calls") or []:
+                fn = tc.get("function") or {}
+                raw_a = fn.get("arguments", "{}")
+                try:
+                    parsed_a = raw_a if isinstance(raw_a, dict) else json.loads(raw_a or "{}")
+                except json.JSONDecodeError:
+                    parsed_a = {}
+                blocks.append(
+                    {
+                        "type": "tool_use",
+                        "id": str(tc.get("id") or "call_0"),
+                        "name": str(fn.get("name") or ""),
+                        "input": parsed_a if isinstance(parsed_a, dict) else {},
+                    }
+                )
+            _push_msg("assistant", blocks)
+            continue
+
+        if role == "tool":
+            _push_msg(
+                "user",
+                [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": str(m.get("tool_call_id") or "call_0"),
+                        "content": str(content or ""),
+                    }
+                ],
+            )
+            continue
+
+        txt = _extract_text_content(content)
+        if txt:
+            _push_msg("user", [{"type": "text", "text": txt}])
+
+    # Mark last user message block with cache_control when prompt caching enabled
+    if enable_cache and len(anth_msgs) >= 2:
+        for prev in reversed(anth_msgs[:-1]):
+            if prev["role"] == "user" and prev["content"]:
+                last_blk = prev["content"][-1]
+                if isinstance(last_blk, dict) and last_blk.get("type") in ("text", "tool_result"):
+                    last_blk["cache_control"] = {"type": "ephemeral"}
+                break
+
+    payload: Dict[str, Any] = {
+        "model": model_name,
+        "max_tokens": token_limit,
+        "messages": anth_msgs or [{"role": "user", "content": [{"type": "text", "text": "Begin."}]}],
+    }
+
+    if system_parts:
+        sys_text = "\n\n".join(system_parts)
+        if enable_cache:
+            payload["system"] = [{"type": "text", "text": sys_text, "cache_control": {"type": "ephemeral"}}]
+        else:
+            payload["system"] = sys_text
+
+    if tools:
+        anth_tools: List[Dict[str, Any]] = []
+        for t in tools:
+            fn = t.get("function") or {}
+            anth_tools.append(
+                {
+                    "name": fn.get("name", ""),
+                    "description": fn.get("description", ""),
+                    "input_schema": fn.get("parameters") or {"type": "object", "properties": {}},
+                }
+            )
+        if enable_cache and anth_tools:
+            anth_tools[-1]["cache_control"] = {"type": "ephemeral"}
+        payload["tools"] = anth_tools
+
+    if thinking_budget > 0 and token_limit > thinking_budget + 1024:
+        payload["thinking"] = {"type": "enabled", "budget_tokens": thinking_budget}
+    elif temperature is not None:
+        payload["temperature"] = temperature
+
+    return payload
+
+
+def _parse_anthropic_response(data: Dict[str, Any], default_model: str) -> Dict[str, Any]:
+    blocks = data.get("content") or []
+    text_parts: List[str] = []
+    tool_calls: List[Dict[str, Any]] = []
+    for blk in blocks:
+        if not isinstance(blk, dict):
+            continue
+        btype = blk.get("type")
+        if btype == "text" and isinstance(blk.get("text"), str):
+            text_parts.append(blk["text"])
+        elif btype == "tool_use":
+            inp = blk.get("input")
+            args = inp if isinstance(inp, dict) else {}
+            tool_calls.append(
+                {
+                    "id": str(blk.get("id") or ""),
+                    "tool": str(blk.get("name") or ""),
+                    "args": args,
+                    "raw_arguments": json.dumps(args),
+                }
+            )
+    return {
+        "ok": True,
+        "model": data.get("model") or default_model,
+        "stub": False,
+        "backend": "anthropic",
+        "completion": "\n".join(text_parts),
+        "tool_calls": tool_calls,
+        "finish_reason": data.get("stop_reason"),
+        "usage": _extract_usage(data),
+    }
+
+
 def _retry_after_seconds(resp: httpx.Response, attempt: int) -> float:
     hdr = resp.headers.get("retry-after")
     if hdr:
@@ -150,7 +334,7 @@ def _retry_after_seconds(resp: httpx.Response, attempt: int) -> float:
 
 
 class ModelClient:
-    """Reusable async OpenAI-compatible chat completions client with retries."""
+    """Reusable async dual-API (Anthropic Messages / OpenAI Chat Completions) client."""
 
     def __init__(
         self,
@@ -163,15 +347,12 @@ class ModelClient:
         self.omit_temperature = False
         self.use_max_completion_tokens = False
         self.tools_unsupported = False
+        self.disable_thinking = False
+        self.disable_cache = not _env_flag("PLE_PROMPT_CACHE", default=True)
 
     async def _ensure_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
-            timeout = httpx.Timeout(
-                connect=30.0,
-                read=self.timeout_sec,
-                write=60.0,
-                pool=30.0,
-            )
+            timeout = httpx.Timeout(connect=30.0, read=self.timeout_sec, write=60.0, pool=30.0)
             self._client = httpx.AsyncClient(timeout=timeout, trust_env=True)
         return self._client
 
@@ -190,46 +371,53 @@ class ModelClient:
         tools: Optional[List[Dict[str, Any]]] = None,
         tool_choice: Optional[Any] = None,
     ) -> Dict[str, Any]:
-        endpoint, configured = resolve_chat_endpoint()
-        api_key = (
-            os.environ.get("MODEL_API_KEY")
-            or os.environ.get("OPENAI_API_KEY")
-            or os.environ.get("GOOGLE_API_KEY")
-            or ""
-        )
+        backend, endpoint, api_key = resolve_backend()
         model_name = model or os.environ.get("MODEL_NAME", "ple-sponsored-model")
 
-        if not configured or not endpoint:
+        if backend == "stub" or not endpoint:
             snippet = prompt or (json.dumps(messages[-1]) if messages else "")
             return {
                 "ok": True,
                 "model": model_name,
                 "stub": True,
+                "backend": "stub",
                 "completion": (
                     f"[Local stub] Plan for: {snippet[:120]}...\n"
-                    "Configure MODEL_BASE_URL (or MODEL_ENDPOINT) to query a sponsored "
-                    "foundation model (the evaluator supplies the key at runtime)."
+                    "Configure MODEL_BASE_URL (or ANTHROPIC_BASE_URL) to query a live model."
                 ),
                 "tool_calls": [],
                 "finish_reason": "stop",
                 "usage": {"input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0},
             }
 
-        if messages is None:
-            messages = [{"role": "user", "content": prompt or ""}]
-
-        headers = {"Content-Type": "application/json"}
-        if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
-
+        msg_list = messages if messages is not None else [{"role": "user", "content": prompt or ""}]
         token_limit = int(max_tokens if max_tokens is not None else DEFAULT_MAX_TOKENS)
+        thinking_budget = int(os.environ.get("PLE_THINKING_BUDGET", "0") or 0)
         reasoning_effort = (os.environ.get("PLE_REASONING_EFFORT") or "").strip()
 
-        def _build_payload() -> Dict[str, Any]:
-            body: Dict[str, Any] = {
-                "model": model_name,
-                "messages": messages,
+        if backend == "anthropic":
+            headers = {
+                "Content-Type": "application/json",
+                "x-api-key": api_key,
+                "anthropic-version": os.environ.get("ANTHROPIC_VERSION", "2023-06-01"),
             }
+        else:
+            headers = {"Content-Type": "application/json"}
+            if api_key:
+                headers["Authorization"] = f"Bearer {api_key}"
+
+        def _build_payload() -> Dict[str, Any]:
+            if backend == "anthropic":
+                return _convert_to_anthropic_payload(
+                    model_name=model_name,
+                    messages=msg_list,
+                    tools=None if self.tools_unsupported else tools,
+                    token_limit=token_limit,
+                    temperature=None if self.omit_temperature else temperature,
+                    enable_cache=not self.disable_cache,
+                    thinking_budget=0 if self.disable_thinking else thinking_budget,
+                )
+            body: Dict[str, Any] = {"model": model_name, "messages": msg_list}
             if self.use_max_completion_tokens:
                 body["max_completion_tokens"] = token_limit
             else:
@@ -247,7 +435,6 @@ class ModelClient:
         client = await self._ensure_client()
         transient_attempts = 0
         compat_adjustments = 0
-        last_error = "unknown model error"
 
         while True:
             payload = _build_payload()
@@ -273,25 +460,27 @@ class ModelClient:
                     continue
                 return {"ok": False, "model": model_name, "stub": False, "error": last_error}
 
-            if resp.status_code == 400 and compat_adjustments < 4:
+            if resp.status_code == 400 and compat_adjustments < 6:
                 err_text = resp.text.lower()
                 adjusted = False
+                if "thinking" in err_text and not self.disable_thinking:
+                    self.disable_thinking = True
+                    adjusted = True
+                if "cache_control" in err_text and not self.disable_cache:
+                    self.disable_cache = True
+                    adjusted = True
                 if "temperature" in err_text and not self.omit_temperature:
                     self.omit_temperature = True
                     adjusted = True
-                    logger.info("Model rejected temperature; omitting for subsequent calls")
-                if "max_completion_tokens" in err_text and not self.use_max_completion_tokens:
+                if backend == "openai" and "max_completion_tokens" in err_text and not self.use_max_completion_tokens:
                     self.use_max_completion_tokens = True
                     adjusted = True
-                    logger.info("Model prefers max_completion_tokens; switching parameter name")
                 elif "max_tokens" in err_text and token_limit > 4096:
                     token_limit = 8192 if token_limit > 8192 else 4096
                     adjusted = True
-                    logger.info("Model rejected max_tokens; clamping to %d", token_limit)
                 if tools and ("tool" in err_text or "function" in err_text) and not self.tools_unsupported:
                     self.tools_unsupported = True
                     adjusted = True
-                    logger.info("Model rejected native tools param; falling back to text tool calling")
                 if adjusted:
                     compat_adjustments += 1
                     continue
@@ -308,32 +497,27 @@ class ModelClient:
             try:
                 data = resp.json()
             except ValueError as exc:
-                return {
-                    "ok": False,
-                    "model": model_name,
-                    "stub": False,
-                    "error": f"invalid JSON from model endpoint: {exc}",
-                }
+                return {"ok": False, "model": model_name, "stub": False, "error": f"invalid JSON from model endpoint: {exc}"}
+
+            if backend == "anthropic":
+                out = _parse_anthropic_response(data, model_name)
+                out["tools_unsupported"] = self.tools_unsupported
+                return out
 
             choices = data.get("choices") or []
             choice = choices[0] if choices and isinstance(choices[0], dict) else {}
             message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
-            completion_text = _extract_text_content(message.get("content"))
-            tool_calls = _extract_tool_calls(message)
-            usage = _extract_usage(data)
-
             return {
                 "ok": True,
                 "model": data.get("model") or model_name,
                 "stub": False,
-                "completion": completion_text,
-                "tool_calls": tool_calls,
+                "backend": "openai",
+                "completion": _extract_text_content(message.get("content")),
+                "tool_calls": _extract_openai_tool_calls(message),
                 "finish_reason": choice.get("finish_reason"),
-                "usage": usage,
+                "usage": _extract_usage(data),
                 "tools_unsupported": self.tools_unsupported,
             }
-
-        return {"ok": False, "model": model_name, "stub": False, "error": last_error}
 
 
 def register_model_tools(registry: MCPToolRegistry) -> None:
