@@ -118,7 +118,11 @@ _BUILTIN_TASKS: List[Dict[str, Any]] = [
     },
     {
         "task_id": "ple-dev-ifc4-02",
-        "instruction": "Validate building.ifc, fix dangling references, write building_fixed.ifc.",
+        "instruction": (
+            "Read /workspace/building.ifc directly with read_file, call ifc4_validate to find dangling STEP #ref IDs, "
+            "repair them (point to valid defined entity IDs), write the valid IFC4 file to /workspace/building_fixed.ifc, "
+            "re-check with ifc4_validate, and call finish."
+        ),
         "expected_deliverables": ["/workspace/building_fixed.ifc"],
         "hard_constraints": ["ISO-10303-21 STEP", "FILE_SCHEMA(('IFC4'))", "0 dangling #refs"],
         "scenario": "ifc4_dangling_ref",
@@ -173,7 +177,13 @@ def _evaluate_gate(expected: List[str], artifacts: Dict[str, str]) -> List[Dict[
         except json.JSONDecodeError:
             specs_dict = None
     seen = set()
-    all_paths = list(expected) + [f"/workspace/{k}" if not k.startswith("/") else k for k in artifacts.keys()]
+    # Evaluate expected deliverables (and non-input generated artifacts; never fail on intentionally broken input `building.ifc`)
+    input_names = {"building.ifc"}
+    all_paths = list(expected) + [
+        f"/workspace/{k}" if not k.startswith("/") else k
+        for k in artifacts.keys()
+        if k not in input_names or f"/workspace/{k}" in expected
+    ]
     for p in all_paths:
         norm = p.lstrip("/")
         if norm.startswith("workspace/"):
@@ -404,10 +414,11 @@ async def _run_live_agent(
     model_name: str,
     api_key: str,
     instruction: str,
-    max_rounds: int = 12,
+    max_rounds: int = 16,
     enable_critic: bool = False,
     enable_survey: bool = False,
     job_id: Optional[str] = None,
+    expected_deliverables: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     t0 = time.perf_counter()
     serve_port = find_free_port(0)
@@ -415,7 +426,7 @@ async def _run_live_agent(
     final_message = ""
     error = ""
     passed = False
-    expected = extract_expected_deliverables(instruction, "/workspace")
+    expected = list(expected_deliverables) if expected_deliverables else extract_expected_deliverables(instruction, "/workspace")
 
     def _sync_job(root_dir: Path, done_flag: bool = False) -> Dict[str, Any]:
         snap = _summarize_trace(
@@ -527,8 +538,10 @@ async def _run_live_agent(
                             run_cmd: Any = cmd_str
                             # On Windows local testing, execute `python3 -c ...` via active interpreter without cmd.exe single-quote issues
                             if os.name == "nt":
+                                import re as _re
                                 root_posix = str(root.resolve()).replace("\\", "/")
-                                cmd_str = cmd_str.replace("/workspace/", root_posix + "/").replace("/tmp/", root_posix + "/.tmp/")
+                                cmd_str = _re.sub(r"/workspace(?=/|$|\s|'|\"|;|&|\))", root_posix, cmd_str)
+                                cmd_str = _re.sub(r"/tmp(?=/|$|\s|'|\"|;|&|\))", root_posix + "/.tmp", cmd_str)
                                 if cmd_str.lstrip().startswith("python3 "):
                                     try:
                                         argv = _shlex.split(cmd_str, posix=True)
@@ -925,6 +938,7 @@ HTML_PAGE = """<!doctype html>
     }
 
     async function runLiveCustom() {
+      const selTask = TASKS[Number(document.getElementById("taskSelect").value || 0)];
       const r = await fetch("/api/run_live", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -933,7 +947,8 @@ HTML_PAGE = """<!doctype html>
           model_name: document.getElementById("liveModel").value,
           api_key: "",
           instruction: document.getElementById("livePrompt").value,
-          max_rounds: 10,
+          expected_deliverables: (selTask && selTask.expected_deliverables) || [],
+          max_rounds: 16,
           enable_critic: false,
           enable_survey: false
         })
@@ -1053,10 +1068,11 @@ class CockpitHandler(BaseHTTPRequestHandler):
                     model_name=str(body.get("model_name") or ""),
                     api_key=str(body.get("api_key") or ""),
                     instruction=str(body.get("instruction") or ""),
-                    max_rounds=int(body.get("max_rounds") or 8),
+                    max_rounds=int(body.get("max_rounds") or 16),
                     enable_critic=bool(body.get("enable_critic")),
                     enable_survey=bool(body.get("enable_survey")),
                     job_id=jid,
+                    expected_deliverables=body.get("expected_deliverables") or None,
                 ))
             threading.Thread(target=_bg, daemon=True).start()
             self._send(HTTPStatus.OK, "application/json", json.dumps({"ok": True, "job_id": jid}).encode("utf-8"))
