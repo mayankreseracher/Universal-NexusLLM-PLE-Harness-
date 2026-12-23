@@ -722,7 +722,7 @@ HTML_PAGE = """<!doctype html>
       // Deliverable Gate
       const gate = d.gate || [];
       document.getElementById("gateBody").innerHTML = gate.map(g =>
-        '<tr><td>' + esc(g.filename) + '</td><td>' + (g.exists ? "Yes" : "No") + '</td><td>' + g.size + ' B</td><td>' + esc(g.format_check) + '</td><td class="' + (g.status === "PASS" ? "ok" : "err") + '">' + esc(g.status) + '</td></tr>'
+        '<tr><td>' + esc(g.filename) + '</td><td>' + (g.exists ? "✅" : "❌") + '</td><td>' + g.size + ' B</td><td>' + esc(g.format_check) + '</td><td class="' + (g.status === "PASS" ? "ok" : "err") + '">' + (g.status === "PASS" ? "✅ PASS" : "❌ FAIL") + '</td></tr>'
       ).join("") || '<tr><td colspan="5">No deliverables checked.</td></tr>';
       const hasFail = gate.some(g => g.status === "FAIL");
       const rBtn = document.getElementById("repairBtn");
@@ -762,10 +762,25 @@ HTML_PAGE = """<!doctype html>
 
     async function triggerRepair() {
       if (!LAST_RUN) return;
-      document.getElementById("gateNote").textContent = "Running repair round " + REPAIR_ROUND + "...";
+      const failing = (LAST_RUN.gate || []).filter(g => g.status === "FAIL");
+      const issuesText = failing.length
+        ? failing.map(g => g.filename + ": " + g.format_check).join("; ")
+        : "Re-verify all deliverables";
+      document.getElementById("gateNote").textContent = "Running targeted repair round " + REPAIR_ROUND + " (" + issuesText + ")...";
+      const r = await fetch("/api/repair", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          scenario: LAST_RUN.scenario,
+          round: REPAIR_ROUND,
+          issues: failing,
+          base_url: document.getElementById("liveUrl").value,
+          model_name: document.getElementById("liveModel").value,
+        }),
+      });
       REPAIR_ROUND += 1;
-      await runSelectedTask();
-      document.getElementById("gateNote").textContent = "Repair round completed — gate re-evaluated.";
+      renderRun(await r.json());
+      document.getElementById("gateNote").textContent = "Targeted repair round completed — gate re-evaluated.";
     }
 
     async function detectModels() {
@@ -848,6 +863,26 @@ class CockpitHandler(BaseHTTPRequestHandler):
             return
         if self.path == "/api/run_scenario":
             res = asyncio.run(_run_mock(str(body.get("scenario") or "scientific_calc_flow")))
+            self._send(HTTPStatus.OK, "application/json", json.dumps(res).encode("utf-8"))
+            return
+        if self.path == "/api/repair":
+            scen = str(body.get("scenario") or "")
+            issues = body.get("issues") or []
+            if scen.startswith("live:"):
+                model_name = scen.split(":", 1)[1]
+                issue_lines = "\n".join(f"- {i.get('filename')}: {i.get('format_check')}" for i in issues) or "- Re-verify all deliverables"
+                repair_prompt = f"REPAIR ROUND {body.get('round', 1)}: Fix these deliverable gate issues and call finish:\n{issue_lines}"
+                res = asyncio.run(_run_live_agent(
+                    base_url=str(body.get("base_url") or ""),
+                    model_name=model_name,
+                    api_key="",
+                    instruction=repair_prompt,
+                    max_rounds=8,
+                    enable_critic=True,
+                    enable_survey=True,
+                ))
+            else:
+                res = asyncio.run(_run_mock(scen or "shear_wall_verify"))
             self._send(HTTPStatus.OK, "application/json", json.dumps(res).encode("utf-8"))
             return
         if self.path == "/api/probe_models":
