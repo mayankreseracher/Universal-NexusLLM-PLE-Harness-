@@ -136,7 +136,11 @@ _BUILTIN_TASKS: List[Dict[str, Any]] = [
     },
     {
         "task_id": "ple-dev-cooling-04",
-        "instruction": "Compute a 25-year cooling tower cost study (qty 2, unit $15000) to /workspace/cost_study.txt.",
+        "instruction": (
+            "No input files exist in /workspace. Call cost_estimate_civil(component_type='cooling_tower', quantity=2, "
+            "unit_cost_usd=15000, years=25, discount_rate=0.05), write /workspace/cost_study.txt including initial cost, "
+            "25-year study period, 5% discount rate, present worth, and total life-cycle cost (LCC), then call finish."
+        ),
         "expected_deliverables": ["/workspace/cost_study.txt"],
         "hard_constraints": ["25-year horizon", "5% discount rate", "Present worth + LCC"],
         "scenario": "cost_study_xml",
@@ -163,6 +167,32 @@ def _load_artifacts_tasks() -> Dict[str, Any]:
                     })
             except Exception:  # noqa: BLE001
                 continue
+
+    if not tasks:
+        hf_cache = Path.home() / ".cache" / "huggingface" / "hub" / "datasets--google--physical-engineerings-last-exam"
+        if hf_cache.exists():
+            cards_files = sorted(hf_cache.rglob("task_cards.jsonl"))
+            if cards_files:
+                try:
+                    for line in cards_files[-1].read_text(encoding="utf-8").splitlines():
+                        if not line.strip():
+                            continue
+                        c = json.loads(line)
+                        tid = str(c.get("task_id") or "")
+                        instr = str(c.get("instruction") or "")
+                        deliv = c.get("deliverables") or extract_expected_deliverables(instr)
+                        domain = str(c.get("domain_name") or c.get("domain") or "engineering")
+                        grading = str(c.get("grading") or "")
+                        tasks.append({
+                            "task_id": tid,
+                            "instruction": instr,
+                            "expected_deliverables": deliv,
+                            "hard_constraints": [f"Domain: {domain}", f"Grading: {grading}", f"Timeout: {c.get('agent_timeout_min', 360)}m"],
+                            "source": "hf-dev-set",
+                        })
+                except Exception:  # noqa: BLE001
+                    tasks = []
+
     return {"from_artifacts": len(tasks) > 0, "tasks": tasks if tasks else _BUILTIN_TASKS}
 
 
