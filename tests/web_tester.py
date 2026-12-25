@@ -698,10 +698,18 @@ HTML_PAGE = """<!doctype html>
             <div style="margin-top:4px;"><strong>Hard Constraints:</strong> <span id="tConst" style="color:#fcd34d;">—</span></div>
           </div>
           <details style="margin-top:8px;font-size:12px;">
-            <summary style="cursor:pointer;color:var(--muted);">Custom / Live Local LLM Override (Ollama / vLLM / Fine-Tuned)</summary>
+            <summary style="cursor:pointer;color:var(--muted);">Provider / API Key Override (Google Gemini / GCP Proxy / Local llama.cpp)</summary>
             <div class="row" style="margin-top:6px;">
-              <input id="liveUrl" value="http://127.0.0.1:11434/v1" style="flex:1.4;" placeholder="Base URL"/>
-              <input id="liveModel" value="" style="flex:1;" placeholder="Auto-detect from /v1/models"/>
+              <select id="providerPreset" onchange="applyProviderPreset()" style="flex:1;">
+                <option value="local">Local llama.cpp / Ollama (127.0.0.1:11434)</option>
+                <option value="gemini">Google Gemini API (AI Studio Key)</option>
+                <option value="gcp_proxy">Google Cloud Model Proxy (localhost:4000)</option>
+              </select>
+              <input id="liveUrl" value="http://127.0.0.1:11434/v1" style="flex:1.3;" placeholder="Base URL"/>
+              <input id="liveModel" value="" style="flex:1;" placeholder="Model ID"/>
+            </div>
+            <div class="row" style="margin-top:6px;">
+              <input id="liveKey" type="password" value="" style="flex:1.5;" placeholder="API Key (AIza... for Gemini, or MODEL_PROXY_KEY)"/>
               <button class="btn sec" onclick="detectModels()">Detect</button>
               <button class="btn" onclick="runLiveCustom()">Run Live LLM</button>
             </div>
@@ -946,6 +954,7 @@ HTML_PAGE = """<!doctype html>
             issues: failing,
             base_url: document.getElementById("liveUrl").value,
             model_name: document.getElementById("liveModel").value,
+            api_key: document.getElementById("liveKey").value,
           }),
         });
         const data = await r.json();
@@ -961,8 +970,22 @@ HTML_PAGE = """<!doctype html>
       }
     }
 
+    function applyProviderPreset() {
+      const p = document.getElementById("providerPreset").value;
+      if (p === "gemini") {
+        document.getElementById("liveUrl").value = "https://generativelanguage.googleapis.com/v1beta/openai";
+        document.getElementById("liveModel").value = "gemini-2.5-flash";
+      } else if (p === "gcp_proxy") {
+        document.getElementById("liveUrl").value = "http://127.0.0.1:4000/v1";
+        document.getElementById("liveModel").value = "gemini-3.8-flash";
+      } else {
+        document.getElementById("liveUrl").value = "http://127.0.0.1:11434/v1";
+        document.getElementById("liveModel").value = "";
+      }
+    }
+
     async function detectModels() {
-      const r = await fetch("/api/probe_models", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ base_url: document.getElementById("liveUrl").value, api_key: "" }) });
+      const r = await fetch("/api/probe_models", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ base_url: document.getElementById("liveUrl").value, api_key: document.getElementById("liveKey").value }) });
       const d = await r.json();
       if (d.ok && d.models.length) document.getElementById("liveModel").value = d.models[0];
     }
@@ -975,7 +998,7 @@ HTML_PAGE = """<!doctype html>
         body: JSON.stringify({
           base_url: document.getElementById("liveUrl").value,
           model_name: document.getElementById("liveModel").value,
-          api_key: "",
+          api_key: document.getElementById("liveKey").value,
           instruction: document.getElementById("livePrompt").value,
           expected_deliverables: (selTask && selTask.expected_deliverables) || [],
           max_rounds: 16,
@@ -1068,7 +1091,7 @@ class CockpitHandler(BaseHTTPRequestHandler):
                     asyncio.run(_run_live_agent(
                         base_url=str(body.get("base_url") or "http://127.0.0.1:11434/v1"),
                         model_name=model_name,
-                        api_key="",
+                        api_key=str(body.get("api_key") or ""),
                         instruction=repair_prompt,
                         max_rounds=10,
                         enable_critic=False,

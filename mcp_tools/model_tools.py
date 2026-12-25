@@ -94,7 +94,7 @@ def resolve_chat_endpoint() -> Tuple[Optional[str], bool]:
 
     if base.endswith("/chat/completions"):
         return base, True
-    if base.endswith("/v1"):
+    if base.endswith("/v1") or base.endswith("/openai") or base.endswith("/v1beta"):
         return f"{base}/chat/completions", True
     return f"{base}/v1/chat/completions", True
 
