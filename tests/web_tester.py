@@ -688,6 +688,19 @@ HTML_PAGE = """<!doctype html>
         <div class="card">
           <h2>1. Task Ingestion Panel <button class="btn sec" onclick="loadArtifactsTasks()">Load from artifacts/</button></h2>
           <div class="row" style="margin-bottom:8px;">
+            <select id="providerPreset" onchange="applyProviderPreset()" style="flex:1;">
+              <option value="local">Local llama.cpp / Ollama (127.0.0.1:11434)</option>
+              <option value="gemini">Google Gemini API (AI Studio Key)</option>
+              <option value="gcp_proxy">Google Cloud Model Proxy (localhost:4000)</option>
+            </select>
+            <input id="liveKey" type="password" value="" style="flex:1.2;" placeholder="API Key (AIza... for Gemini)"/>
+            <button class="btn sec" onclick="detectModels()">Detect</button>
+          </div>
+          <div class="row" style="margin-bottom:8px;">
+            <input id="liveUrl" value="http://127.0.0.1:11434/v1" style="flex:1.4;" placeholder="Base URL"/>
+            <input id="liveModel" value="" style="flex:1;" placeholder="Model ID"/>
+          </div>
+          <div class="row" style="margin-bottom:8px;">
             <select id="taskSelect" onchange="selectTask()" style="flex:1;"></select>
             <button class="btn go" id="runTaskBtn" onclick="runSelectedTask()">Run Task (Live AI)</button>
           </div>
@@ -698,22 +711,11 @@ HTML_PAGE = """<!doctype html>
             <div style="margin-top:4px;"><strong>Hard Constraints:</strong> <span id="tConst" style="color:#fcd34d;">—</span></div>
           </div>
           <details style="margin-top:8px;font-size:12px;">
-            <summary style="cursor:pointer;color:var(--muted);">Provider / API Key Override (Google Gemini / GCP Proxy / Local llama.cpp)</summary>
-            <div class="row" style="margin-top:6px;">
-              <select id="providerPreset" onchange="applyProviderPreset()" style="flex:1;">
-                <option value="local">Local llama.cpp / Ollama (127.0.0.1:11434)</option>
-                <option value="gemini">Google Gemini API (AI Studio Key)</option>
-                <option value="gcp_proxy">Google Cloud Model Proxy (localhost:4000)</option>
-              </select>
-              <input id="liveUrl" value="http://127.0.0.1:11434/v1" style="flex:1.3;" placeholder="Base URL"/>
-              <input id="liveModel" value="" style="flex:1;" placeholder="Model ID"/>
-            </div>
-            <div class="row" style="margin-top:6px;">
-              <input id="liveKey" type="password" value="" style="flex:1.5;" placeholder="API Key (AIza... for Gemini, or MODEL_PROXY_KEY)"/>
-              <button class="btn sec" onclick="detectModels()">Detect</button>
-              <button class="btn" onclick="runLiveCustom()">Run Live LLM</button>
-            </div>
+            <summary style="cursor:pointer;color:var(--muted);">Custom Prompt Override</summary>
             <textarea id="livePrompt" rows="2" style="margin-top:6px;" placeholder="Custom instruction..."></textarea>
+            <div class="row" style="margin-top:6px;">
+              <button class="btn" onclick="runLiveCustom()">Run Custom Prompt</button>
+            </div>
           </details>
         </div>
 
