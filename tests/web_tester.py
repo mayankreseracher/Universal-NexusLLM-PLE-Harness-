@@ -667,7 +667,7 @@ HTML_PAGE = """<!doctype html>
   <header>
     <div>
       <h1>Universal NexusLLM — PLE Competition Agent Studio</h1>
-      <p>google-cloud/claude-opus-5-5 · Protocol v1 · TwinLedger · Deliverable Gate &amp; Repair</p>
+      <p>google-cloud/gemini-3.8-flash · Protocol v1 · TwinLedger · Deliverable Gate &amp; Repair</p>
     </div>
     <span class="pill" id="healthBadge">Connecting...</span>
   </header>

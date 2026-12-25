@@ -34,7 +34,7 @@
   <!-- Model Client -->
   <rect x="760" y="80" width="170" height="120" rx="10" fill="#111827" stroke="#f59e0b" stroke-width="1.5"/>
   <text x="845" y="108" text-anchor="middle" fill="#fcd34d" font-size="13" font-weight="700">model_tools.py</text>
-  <text x="845" y="132" text-anchor="middle" fill="#cbd5e1" font-size="11">claude-opus-5-5</text>
+  <text x="845" y="132" text-anchor="middle" fill="#cbd5e1" font-size="11">gemini-3.8-flash</text>
   <text x="845" y="152" text-anchor="middle" fill="#94a3b8" font-size="10">Anthropic Prompt Cache</text>
   <text x="845" y="168" text-anchor="middle" fill="#94a3b8" font-size="10">OpenAI-Compat Fallback</text>
   <text x="845" y="184" text-anchor="middle" fill="#94a3b8" font-size="10">429/5xx Backoff Retries</text>

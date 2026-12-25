@@ -2,7 +2,7 @@
 
 - **Repository:** https://github.com/mayankreseracher/Universal-NexusLLM-PLE-Harness-
 - **Commit SHA:** `d56be09b5b0c1a031c737d6b32ddfa61fd2b12a0` *(update after final `artifacts/` commit)*
-- **Model:** `google-cloud/claude-opus-5-5`
+- **Model:** `google-cloud/gemini-3.8-flash`
 
 ---
 
